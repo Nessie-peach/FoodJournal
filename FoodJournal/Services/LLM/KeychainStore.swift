@@ -1,11 +1,11 @@
 import Foundation
 import Security
 
-/// iOS Keychain 封装（kSecClassGenericPassword），仅用于存储 LLM API Key。
+/// iOS Keychain 封装（kSecClassGenericPassword），用于存储 LLM API Key 与云同步凭据。
 /// 注意：Key 只进 Keychain，不写 UserDefaults、不打日志、不落任何文件。
 struct KeychainStore {
-    /// Keychain 条目中的账号字段（固定值）
-    private static let account = "apiKey"
+    /// Keychain 条目默认的账号字段（LLM API Key）
+    private static let defaultAccount = "apiKey"
 
     /// 识图模型的 Keychain 服务名
     static let vision = KeychainStore(service: "com.pigeon.foodjournal.llm.vision")
@@ -14,16 +14,19 @@ struct KeychainStore {
     static let advice = KeychainStore(service: "com.pigeon.foodjournal.llm.advice")
 
     let service: String
+    /// 同一 service 下区分用途的 account（LLM Key / 设备 key / 注册令牌）
+    let account: String
 
-    init(service: String) {
+    init(service: String, account: String = KeychainStore.defaultAccount) {
         self.service = service
+        self.account = account
     }
 
     private var baseQuery: [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: Self.account,
+            kSecAttrAccount as String: account,
         ]
     }
 
