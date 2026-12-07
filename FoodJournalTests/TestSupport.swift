@@ -9,6 +9,7 @@ enum TestSupport {
         return try ModelContainer(
             for: Meal.self, FoodItem.self, WeightRecord.self,
                 DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self,
+                CloudOutbox.self,
             configurations: config
         )
     }

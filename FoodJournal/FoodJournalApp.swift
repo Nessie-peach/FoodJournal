@@ -24,7 +24,8 @@ struct FoodJournalApp: App {
         do {
             return try ModelContainer(
                 for: Meal.self, FoodItem.self, WeightRecord.self,
-                DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self
+                DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self,
+                CloudOutbox.self
             )
         } catch {
             fatalError("无法创建数据容器：\(error)")
