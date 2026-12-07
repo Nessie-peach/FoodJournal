@@ -255,6 +255,7 @@ struct HomeView: View {
                 Image(systemName: "plus")
             }
             .accessibilityLabel("新增一餐")
+            .accessibilityIdentifier("home.add.meal")
         }
     }
 
@@ -395,6 +396,7 @@ struct HomeView: View {
                 .onDelete(perform: deleteMeals)
             } header: {
                 Text("今日记录（\(todayMeals.count)）")
+                    .accessibilityIdentifier("today.list.header")
             } footer: {
                 if todayMeals.isEmpty {
                     Text("还没有记录，点右上角 + 记一餐吧")
@@ -1036,11 +1038,13 @@ private struct MealRow: View {
             HStack {
                 Text(meal.name.isEmpty ? "未命名一餐" : meal.name)
                     .font(.body.weight(.medium))
+                    .accessibilityIdentifier("today.meal.name")
                 Spacer()
                 Text("\(Int(meal.totalCalories)) 千卡")
                     .font(.subheadline.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(.orange)
+                    .accessibilityIdentifier("today.meal.calories")
             }
             HStack(spacing: 8) {
                 if let type = meal.type {
@@ -1055,6 +1059,7 @@ private struct MealRow: View {
                 Text("\(meal.items.count) 个菜品")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("today.meal.items")
             }
         }
         .padding(.vertical, 2)

@@ -60,6 +60,18 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/FoodJournal.app/FoodJournal
         BUNDLE_LOADER: $(TEST_HOST)
+  FoodJournalUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: FoodJournalUITests
+    dependencies:
+      - target: FoodJournal
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.somethingwierd.FoodJournalUITests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: FoodJournal
 schemes:
   FoodJournal:
     build:
@@ -74,3 +86,4 @@ schemes:
         parallelizable: false
       targets:
         - FoodJournalTests
+        - FoodJournalUITests

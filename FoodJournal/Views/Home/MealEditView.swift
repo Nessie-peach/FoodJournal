@@ -146,6 +146,7 @@ struct MealEditView: View {
             Section("基本信息") {
                 TextField("餐名（如：麦当劳巨无霸套餐）", text: $name)
                     .focused($nameFieldFocused)
+                    .accessibilityIdentifier("meal.edit.name")
 
                 Picker("餐段", selection: $mealType) {
                     ForEach(MealType.allCases) { type in
@@ -236,6 +237,7 @@ struct MealEditView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("保存") { save() }
+                    .accessibilityIdentifier("meal.edit.save")
             }
         }
     }
@@ -326,6 +328,7 @@ private struct ItemRow: View {
             HStack(spacing: 6) {
                 TextField("菜品名称", text: $draft.name)
                     .font(.body.weight(.medium))
+                    .accessibilityIdentifier("meal.edit.item.name")
                 if showOfficialBadge {
                     Text("官方")
                         .font(.system(size: 11))
@@ -338,10 +341,10 @@ private struct ItemRow: View {
             }
 
             HStack(spacing: 8) {
-                nutrientField("热量", text: $draft.caloriesText, unit: "千卡", width: 74)
-                nutrientField("蛋白", text: $draft.proteinText, unit: "g", width: 52)
-                nutrientField("碳水", text: $draft.carbsText, unit: "g", width: 52)
-                nutrientField("脂肪", text: $draft.fatText, unit: "g", width: 52)
+                nutrientField("热量", text: $draft.caloriesText, unit: "千卡", width: 74, identifier: "meal.edit.item.calories")
+                nutrientField("蛋白", text: $draft.proteinText, unit: "g", width: 52, identifier: "meal.edit.item.protein")
+                nutrientField("碳水", text: $draft.carbsText, unit: "g", width: 52, identifier: "meal.edit.item.carbs")
+                nutrientField("脂肪", text: $draft.fatText, unit: "g", width: 52, identifier: "meal.edit.item.fat")
             }
         }
         .padding(.vertical, 2)
@@ -352,7 +355,7 @@ private struct ItemRow: View {
         .onChange(of: draft.fatText) { _, _ in draft.nutrientsEdited = true }
     }
 
-    private func nutrientField(_ label: String, text: Binding<String>, unit: String, width: CGFloat) -> some View {
+    private func nutrientField(_ label: String, text: Binding<String>, unit: String, width: CGFloat, identifier: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(label)(\(unit))")
                 .font(.caption2)
@@ -363,6 +366,7 @@ private struct ItemRow: View {
                 .frame(width: width)
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()
+                .accessibilityIdentifier(identifier)
         }
     }
 }
