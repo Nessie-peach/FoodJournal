@@ -14,17 +14,21 @@ protocol WeightRepositoryProtocol {
 @MainActor
 final class WeightRepository: WeightRepositoryProtocol {
     private let context: ModelContext
+    private let outbox: CloudOutboxStore
 
-    init(context: ModelContext) {
+    init(context: ModelContext, outbox: CloudOutboxStore? = nil) {
         self.context = context
+        self.outbox = outbox ?? CloudOutboxStore(context: context)
     }
 
     func insert(_ record: WeightRecord) throws {
         context.insert(record)
+        try outbox.enqueue(entityType: .weight, entityID: record.id, operation: .upsert, save: false)
         try context.save()
     }
 
     func delete(_ record: WeightRecord) throws {
+        try outbox.enqueue(entityType: .weight, entityID: record.id, operation: .delete, save: false)
         context.delete(record)
         try context.save()
     }

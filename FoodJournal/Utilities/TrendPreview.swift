@@ -25,6 +25,8 @@ enum TrendPreview {
     /// 餐按业务日归属（凌晨 04:00 前算前一天）；快照按自然日 key 取数
     /// （业务日锚点与快照自然日 key 一一对应，凌晨窗口下「今天」业务日的
     /// 消耗即方案 A 的前一自然日快照）。
+    /// 只有存在 HealthKit 数据的快照才计为消耗（R4）：Garmin-only 快照的
+    /// HealthKit 字段为 0，当作真实消耗会显示成「0 千卡」而非「待同步」。
     static func recentThreeDayTrend(
         meals: [Meal],
         snapshots: [DailyHealthSnapshot],
@@ -36,10 +38,11 @@ enum TrendPreview {
             LogicalDay.businessDay(of: $0.date, calendar: calendar)
         }
             .mapValues { dayMeals in dayMeals.reduce(0) { $0 + $1.totalCalories } }
-        let burnByDay = Dictionary(grouping: snapshots) { calendar.startOfDay(for: $0.date) }
-            .mapValues { daySnapshots in
-                daySnapshots.reduce(0) { $0 + $1.activeKcal + $1.restingKcal }
-            }
+        var burnByDay: [Date: Double] = [:]
+        for snapshot in snapshots where snapshot.hasHealthKitData {
+            let day = calendar.startOfDay(for: snapshot.date)
+            burnByDay[day] = snapshot.activeKcal + snapshot.restingKcal
+        }
         let labels = ["今天", "昨天", "前天"]
         return (0..<3).map { offset in
             let day = calendar.date(byAdding: .day, value: -offset, to: today) ?? today

@@ -23,10 +23,12 @@ protocol JournalRepositoryProtocol {
 final class JournalRepository: JournalRepositoryProtocol {
     private let context: ModelContext
     private let calendar: Calendar
+    private let outbox: CloudOutboxStore
 
-    init(context: ModelContext, calendar: Calendar = .current) {
+    init(context: ModelContext, calendar: Calendar = .current, outbox: CloudOutboxStore? = nil) {
         self.context = context
         self.calendar = calendar
+        self.outbox = outbox ?? CloudOutboxStore(context: context)
     }
 
     /// 业务日锚点 → 该锚点所在**自然日**半开区间 [锚点 00:00, 次日 00:00)。
@@ -65,16 +67,25 @@ final class JournalRepository: JournalRepositoryProtocol {
         let normalizedAnchor = calendar.startOfDay(for: anchor)
         if let existing = try journal(forBusinessDay: normalizedAnchor) {
             existing.text = text
+            try outbox.enqueue(
+                entityType: .journal, entityID: existing.id, operation: .upsert, save: false
+            )
             try context.save()
             return existing
         }
         let journal = DailyJournal(date: normalizedAnchor, text: text)
         context.insert(journal)
+        try outbox.enqueue(
+            entityType: .journal, entityID: journal.id, operation: .upsert, save: false
+        )
         try context.save()
         return journal
     }
 
     func delete(_ journal: DailyJournal) throws {
+        try outbox.enqueue(
+            entityType: .journal, entityID: journal.id, operation: .delete, save: false
+        )
         context.delete(journal)
         try context.save()
     }

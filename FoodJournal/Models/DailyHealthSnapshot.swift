@@ -26,6 +26,91 @@ enum HRVSource: String {
     case garmin = "garmin-hrv"
 }
 
+/// 佳明补充指标（R34）：此前只落库部分 Garmin 字段，这里以 JSON 形式补齐
+/// steps / activeKcal / restingKcal / 睡眠分期 / 压力 / 身体电量充放 / HRV status / 静息心率。
+/// 独立 JSON 而非逐列加字段，避免 SwiftData 宽表继续膨胀；DTO 与备份直接解析该 JSON。
+struct GarminExtraMetrics: Codable, Equatable, Sendable {
+    var steps: Int?
+    var activeKcal: Double?
+    var restingKcal: Double?
+    var sleepTotalMin: Double?
+    var lightSleepMin: Double?
+    var avgSleepStress: Double?
+    var stressMax: Double?
+    var bodyBatteryCharged: Int?
+    var bodyBatteryDrained: Int?
+    var hrvStatus: String?
+    var restingHeartRate: Int?
+
+    init(
+        steps: Int? = nil,
+        activeKcal: Double? = nil,
+        restingKcal: Double? = nil,
+        sleepTotalMin: Double? = nil,
+        lightSleepMin: Double? = nil,
+        avgSleepStress: Double? = nil,
+        stressMax: Double? = nil,
+        bodyBatteryCharged: Int? = nil,
+        bodyBatteryDrained: Int? = nil,
+        hrvStatus: String? = nil,
+        restingHeartRate: Int? = nil
+    ) {
+        self.steps = steps
+        self.activeKcal = activeKcal
+        self.restingKcal = restingKcal
+        self.sleepTotalMin = sleepTotalMin
+        self.lightSleepMin = lightSleepMin
+        self.avgSleepStress = avgSleepStress
+        self.stressMax = stressMax
+        self.bodyBatteryCharged = bodyBatteryCharged
+        self.bodyBatteryDrained = bodyBatteryDrained
+        self.hrvStatus = hrvStatus
+        self.restingHeartRate = restingHeartRate
+    }
+
+    /// 从佳明单日汇总映射（字段全空时上层不落库）
+    init(from data: GarminDailyData) {
+        self.init(
+            steps: data.steps,
+            activeKcal: data.activeKcal,
+            restingKcal: data.restingKcal,
+            sleepTotalMin: data.sleepTotalMin,
+            lightSleepMin: data.lightSleepMin,
+            avgSleepStress: data.avgSleepStress,
+            stressMax: data.stressMax,
+            bodyBatteryCharged: data.bodyBatteryCharged,
+            bodyBatteryDrained: data.bodyBatteryDrained,
+            hrvStatus: data.hrvStatus,
+            restingHeartRate: data.restingHeartRate
+        )
+    }
+
+    /// 全部字段为空则为空（不写 JSON）
+    var isEmpty: Bool {
+        steps == nil && activeKcal == nil && restingKcal == nil && sleepTotalMin == nil
+            && lightSleepMin == nil && avgSleepStress == nil && stressMax == nil
+            && bodyBatteryCharged == nil && bodyBatteryDrained == nil
+            && hrvStatus == nil && restingHeartRate == nil
+    }
+
+    /// 编码为 JSON 字符串；全空返回 nil
+    func jsonString() throws -> String? {
+        guard !isEmpty else { return nil }
+        let data = try JSONEncoder().encode(self)
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// 解码 JSON 字符串；nil/空串/损坏数据一律返回 nil（读路径不抛错，避免一条脏数据导致页面崩溃）
+    static func decode(_ json: String?) -> GarminExtraMetrics? {
+        guard let json, !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
+        do {
+            return try JSONDecoder().decode(GarminExtraMetrics.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+}
+
 /// 每日健康快照（来自 Apple Watch / 健康同步）
 @Model
 final class DailyHealthSnapshot {
@@ -73,6 +158,8 @@ final class DailyHealthSnapshot {
     var remSleepMin: Double?
     /// 睡眠分（0-100）
     var sleepScore: Int?
+    /// 佳明补充指标 JSON（`GarminExtraMetrics`）；旧数据/无补充字段时为 nil
+    var garminExtraJSON: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -86,6 +173,7 @@ final class DailyHealthSnapshot {
         hrvMS: Double? = nil,
         hrvSource: String? = nil,
         workoutsJSON: String? = nil,
+        garminExtraJSON: String? = nil,
         syncedAt: Date = .now
     ) {
         self.id = id
@@ -99,6 +187,32 @@ final class DailyHealthSnapshot {
         self.hrvMS = hrvMS
         self.hrvSource = hrvSource
         self.workoutsJSON = workoutsJSON
+        self.garminExtraJSON = garminExtraJSON
         self.syncedAt = syncedAt
     }
+}
+
+// MARK: - 数据来源判定（R4：区分「无数据」与「真实 0」）
+
+extension DailyHealthSnapshot {
+    /// 是否有 HealthKit 口径数据（活动/静息消耗、睡眠、心率、HRV 任一存在）
+    var hasHealthKitData: Bool {
+        activeKcal != 0 || restingKcal != 0 || sleepMinutes > 0 || avgHR > 0 || hrvMS != nil
+    }
+
+    /// 佳明补充指标（解析 `garminExtraJSON`）
+    var garminExtra: GarminExtraMetrics? {
+        GarminExtraMetrics.decode(garminExtraJSON)
+    }
+
+    /// 是否有任一佳明字段（Garmin-only 快照的 HealthKit 字段为 0，不能当真实消耗）
+    var hasGarminData: Bool {
+        hrvLastNightAvg != nil || hrvWeeklyAvg != nil || hrvBaselineLow != nil
+            || hrvBaselineHigh != nil || bodyBatteryCurrent != nil || stressAvg != nil
+            || deepSleepMin != nil || remSleepMin != nil || sleepScore != nil
+            || garminExtra != nil
+    }
+
+    /// 两条来源是否都没有数据（用于空态判定）
+    var hasAnyData: Bool { hasHealthKitData || hasGarminData }
 }

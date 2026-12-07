@@ -45,6 +45,8 @@ func makeTargets(
 
 /// 近 7 个业务日（含 anchorDay 所在业务日）的日均总消耗（activeKcal + restingKcal）。
 /// 快照按自然日 key 与业务日锚点匹配；无任何数据返回 nil；不足 7 天用实际有数据的天数。
+/// 只有存在 HealthKit 数据的快照参与平均：Garmin-only 快照的 HealthKit 字段为 0，
+/// 当成真实消耗会把日均拉低到 0（R4）。
 /// 注意：入参为业务日锚点（LogicalDay.businessDay(of:) 的返回值），
 /// 勿把含时刻的锚点再喂给分界函数（会二次前移一天）。
 func averageBurn(
@@ -52,9 +54,10 @@ func averageBurn(
 ) -> Double? {
     let anchors = (0..<7).compactMap { calendar.date(byAdding: .day, value: -$0, to: anchorDay) }
     let burns: [Double] = anchors.compactMap { anchor in
-        snapshots
-            .first { calendar.isDate($0.date, inSameDayAs: anchor) }
-            .map { $0.activeKcal + $0.restingKcal }
+        guard let snapshot = snapshots.first(where: { calendar.isDate($0.date, inSameDayAs: anchor) }),
+              snapshot.hasHealthKitData
+        else { return nil }
+        return snapshot.activeKcal + snapshot.restingKcal
     }
     return burns.isEmpty ? nil : burns.reduce(0, +) / Double(burns.count)
 }

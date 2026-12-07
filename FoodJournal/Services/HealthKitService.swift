@@ -40,7 +40,13 @@ final class HealthKitService {
     /// 真实 HealthKit 查询用的 store
     private let store = HKHealthStore()
 
-    init(prober: HealthAuthorizationProbing = HealthStoreAuthorizationProber()) {
+    /// 默认 init 在 `@MainActor` 内构造探测器：Swift 6 的默认参数在非隔离上下文求值，
+    /// 不能写成 `init(prober: ... = HealthStoreAuthorizationProber())`（会报 ActorIsolatedCall）
+    init() {
+        self.prober = HealthStoreAuthorizationProber()
+    }
+
+    init(prober: HealthAuthorizationProbing) {
         self.prober = prober
     }
 
@@ -211,13 +217,15 @@ final class HealthKitService {
     /// 睡眠归属口径（简单方案）：睡眠样本按「与当天的区间交集」累计分钟数。
     /// 例如 23:00–07:00 的整段睡眠，贡献 60 分钟给前一天、420 分钟给当天。
     /// sleepStart/sleepEnd 取与当天有交集的样本中最早的入睡时刻 / 最晚的醒来时刻（原始时间，不裁剪）。
+    /// R26：先合并**重叠**的睡眠区间再累计，避免 Apple Watch 与第三方写入的重叠样本被重复计数。
     nonisolated static func attributeSleep(
         asleepIntervals: [SleepInterval], dayStart: Date, dayEnd: Date
     ) -> (minutes: Double, earliestStart: Date?, latestEnd: Date?) {
         var minutes: Double = 0
         var earliestStart: Date?
         var latestEnd: Date?
-        for interval in asleepIntervals where interval.end > dayStart && interval.start < dayEnd {
+        for interval in mergeOverlappingIntervals(asleepIntervals)
+            where interval.end > dayStart && interval.start < dayEnd {
             let overlapStart = max(interval.start, dayStart)
             let overlapEnd = min(interval.end, dayEnd)
             if overlapEnd > overlapStart {
@@ -233,28 +241,39 @@ final class HealthKitService {
         return (minutes, earliestStart, latestEnd)
     }
 
-    /// 运动记录去重合并：以 uuid 为准，同一 uuid 保留已有记录，不产生重复
-    nonisolated static func mergeWorkouts(existing: [WorkoutRecord], incoming: [WorkoutRecord]) -> [WorkoutRecord] {
-        var byUUID = Dictionary(uniqueKeysWithValues: existing.map { ($0.uuid, $0) })
-        for workout in incoming where byUUID[workout.uuid] == nil {
-            byUUID[workout.uuid] = workout
+    /// 按时间排序并合并重叠/相接的睡眠区间（纯函数，便于单测）
+    nonisolated static func mergeOverlappingIntervals(_ intervals: [SleepInterval]) -> [SleepInterval] {
+        let sorted = intervals
+            .filter { $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var merged: [SleepInterval] = []
+        for interval in sorted {
+            if let last = merged.last, interval.start < last.end {
+                merged[merged.count - 1] = SleepInterval(
+                    start: last.start, end: max(last.end, interval.end)
+                )
+            } else {
+                merged.append(interval)
+            }
         }
+        return merged
+    }
+
+    /// 运动记录去重合并：以 uuid 为准；同 uuid 用 incoming（HealthKit 是数据源）的值覆盖旧值，
+    /// 保证时长/消耗/开始时间随健康 App 修正而更新，不产生重复行（R26）。
+    nonisolated static func mergeWorkouts(existing: [WorkoutRecord], incoming: [WorkoutRecord]) -> [WorkoutRecord] {
+        var byUUID: [String: WorkoutRecord] = [:]
+        for workout in existing { byUUID[workout.uuid] = workout }
+        for workout in incoming { byUUID[workout.uuid] = workout }
         return byUUID.values.sorted { $0.startDate < $1.startDate }
     }
 
     nonisolated static func workoutsJSONString(_ workouts: [WorkoutRecord]) -> String? {
-        guard !workouts.isEmpty else { return nil }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(workouts) else { return nil }
-        return String(data: data, encoding: .utf8)
+        WorkoutCodec.encode(workouts)
     }
 
     nonisolated static func decodeWorkouts(_ json: String?) -> [WorkoutRecord] {
-        guard let json, let data = json.data(using: .utf8) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([WorkoutRecord].self, from: data)) ?? []
+        WorkoutCodec.decode(json)
     }
 
     // MARK: - HealthKit async 包装

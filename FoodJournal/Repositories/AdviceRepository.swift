@@ -26,9 +26,11 @@ protocol AdviceRepositoryProtocol {
 @MainActor
 final class AdviceRepository: AdviceRepositoryProtocol {
     private let context: ModelContext
+    private let outbox: CloudOutboxStore
 
-    init(context: ModelContext) {
+    init(context: ModelContext, outbox: CloudOutboxStore? = nil) {
         self.context = context
+        self.outbox = outbox ?? CloudOutboxStore(context: context)
     }
 
     private static func dayRange(for date: Date, calendar: Calendar) -> (start: Date, end: Date)? {
@@ -70,17 +72,26 @@ final class AdviceRepository: AdviceRepositoryProtocol {
             existing.content = content
             existing.generatedAt = .now
             existing.modelTag = modelTag
+            try outbox.enqueue(
+                entityType: .advice, entityID: existing.id, operation: .upsert, save: false
+            )
             try context.save()
             return existing
         }
         let advice = DailyAdvice(date: date, content: content, modelTag: modelTag, channel: channel)
         context.insert(advice)
+        try outbox.enqueue(
+            entityType: .advice, entityID: advice.id, operation: .upsert, save: false
+        )
         try context.save()
         return advice
     }
 
     func save(_ advice: DailyAdvice) throws {
         context.insert(advice)
+        try outbox.enqueue(
+            entityType: .advice, entityID: advice.id, operation: .upsert, save: false
+        )
         try context.save()
     }
 
@@ -113,6 +124,9 @@ final class AdviceRepository: AdviceRepositoryProtocol {
     }
 
     func delete(_ advice: DailyAdvice) throws {
+        try outbox.enqueue(
+            entityType: .advice, entityID: advice.id, operation: .delete, save: false
+        )
         context.delete(advice)
         try context.save()
     }

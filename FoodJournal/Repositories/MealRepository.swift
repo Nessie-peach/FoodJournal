@@ -23,23 +23,30 @@ protocol MealRepositoryProtocol {
 @MainActor
 final class MealRepository: MealRepositoryProtocol {
     private let context: ModelContext
+    /// 待上传队列：与业务写入共用同一个 context，保证同一次 save 落库
+    private let outbox: CloudOutboxStore
 
-    init(context: ModelContext) {
+    init(context: ModelContext, outbox: CloudOutboxStore? = nil) {
         self.context = context
+        self.outbox = outbox ?? CloudOutboxStore(context: context)
     }
 
     func insert(_ meal: Meal) throws {
         context.insert(meal)
+        try outbox.enqueue(entityType: .meal, entityID: meal.id, operation: .upsert, save: false)
         try context.save()
     }
 
     func delete(_ meal: Meal) throws {
+        // 先入队 delete 再删本地对象：outbox 不依赖对象仍然存在
+        try outbox.enqueue(entityType: .meal, entityID: meal.id, operation: .delete, save: false)
         context.delete(meal)
         try context.save()
     }
 
     func update(_ meal: Meal) throws {
         // @Model 对象由 SwiftData 跟踪，直接保存即可
+        try outbox.enqueue(entityType: .meal, entityID: meal.id, operation: .upsert, save: false)
         try context.save()
     }
 

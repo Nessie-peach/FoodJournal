@@ -100,6 +100,8 @@ struct AdviceBackup: Codable, Equatable {
     var content: String
     var generatedAt: Date
     var modelTag: String
+    /// 建议渠道（R7）：`exercise` / `journal`；旧备份无此键 → nil，导入时按 journal 处理
+    var channel: String? = nil
 }
 
 struct BackupPayload: Codable, Equatable {
@@ -157,7 +159,8 @@ struct BackupService {
             advices: advices.map {
                 AdviceBackup(
                     id: $0.id, date: $0.date, content: $0.content,
-                    generatedAt: $0.generatedAt, modelTag: $0.modelTag
+                    generatedAt: $0.generatedAt, modelTag: $0.modelTag,
+                    channel: $0.channel
                 )
             }
         )
@@ -295,7 +298,9 @@ struct BackupService {
             modelContext.insert(
                 DailyAdvice(
                     id: backup.id, date: backup.date, content: backup.content,
-                    generatedAt: backup.generatedAt, modelTag: backup.modelTag
+                    generatedAt: backup.generatedAt, modelTag: backup.modelTag,
+                    // 旧备份无 channel：按旧行为的默认值 journal
+                    channel: backup.channel ?? DailyAdvice.Channel.journal
                 )
             )
             report.advicesAdded += 1
