@@ -89,6 +89,18 @@ struct GarminDailyData: Codable, Equatable, Sendable {
     /// 各项拉取失败的错误摘要（全部成功时为 nil）
     var errors: [String]? = nil
 
+    /// 任一字段有值（R3）：用来区分「五个端点全失败」与「当天确实没有任何数据」。
+    /// 全为 nil 时同步服务不应写空快照，也不应计入成功天数。
+    var hasAnyValue: Bool {
+        hrvLastNightAvg != nil || hrvWeeklyAvg != nil || hrvBaselineLow != nil
+            || hrvBaselineHigh != nil || hrvStatus != nil
+            || bodyBatteryCharged != nil || bodyBatteryDrained != nil || bodyBatteryCurrent != nil
+            || stressAvg != nil || stressMax != nil
+            || sleepTotalMin != nil || deepSleepMin != nil || lightSleepMin != nil
+            || remSleepMin != nil || sleepScore != nil || avgSleepStress != nil
+            || restingHeartRate != nil || steps != nil || activeKcal != nil || restingKcal != nil
+    }
+
     mutating func applyHRV(_ response: GarminHRVResponse) {
         guard let summary = response.hrvSummary else { return }
         hrvLastNightAvg = summary.lastNightAvg
@@ -144,7 +156,8 @@ final class GarminDataClient {
         self.session = session
     }
 
-    private static func makeSession() -> URLSession {
+    /// `nonisolated`：作为 `init` 默认参数在非隔离上下文求值，不能依赖 MainActor
+    nonisolated private static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 90

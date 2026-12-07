@@ -76,7 +76,7 @@ final class HRVSourceLabelTests: XCTestCase {
     // MARK: - 落库持久化
 
     @MainActor
-    func testRepositoryPersistsAndSwitchesHRVSource() throws {
+    func testRepositoryKeepsAppleSDNNLabelAfterGarminUpsert() throws {
         let container = try TestSupport.makeContainer()
         let repository = HealthSnapshotRepository(context: ModelContext(container))
         let day = TestSupport.date(y: 9, d: 22, hour: 15)
@@ -88,28 +88,40 @@ final class HRVSourceLabelTests: XCTestCase {
         )
         XCTAssertEqual(hk.hrvSource, "apple-sdnn")
 
-        // Garmin 字段级合并写入带 HRV → 口径切换为 garmin-hrv
+        // R11：佳明 HRV 是 RMSSD，走 hrvLastNightAvg，**不得**改写 hrvSource
         _ = try repository.upsertGarmin(
             date: day, fields: GarminSnapshotFields(hrvLastNightAvg: 36), syncedAt: day
         )
-        XCTAssertEqual(try repository.snapshot(for: day)?.hrvSource, "garmin-hrv")
+        let merged = try XCTUnwrap(repository.snapshot(for: day))
+        XCTAssertEqual(merged.hrvSource, "apple-sdnn", "hrvSource 只描述 hrvMS，Garmin 不覆盖")
+        XCTAssertEqual(merged.hrvMS, 45, "HealthKit SDNN 保留")
+        XCTAssertEqual(merged.hrvLastNightAvg, 36, "佳明 HRV 单独落 hrvLastNightAvg")
     }
 
     @MainActor
-    func testUpsertNilSourceDoesNotWipeExistingLabel() throws {
+    func testGarminOnlySnapshotKeepsHRVSourceNil() throws {
         let container = try TestSupport.makeContainer()
         let repository = HealthSnapshotRepository(context: ModelContext(container))
         let day = TestSupport.date(y: 9, d: 23, hour: 15)
 
+        // 只有 Garmin 数据：没有 hrvMS，就没有口径标签
         _ = try repository.upsertGarmin(
             date: day, fields: GarminSnapshotFields(hrvLastNightAvg: 36), syncedAt: day
         )
-        XCTAssertEqual(try repository.snapshot(for: day)?.hrvSource, "garmin-hrv")
+        let garminOnly = try XCTUnwrap(repository.snapshot(for: day))
+        XCTAssertNil(garminOnly.hrvSource, "Garmin-only 快照 hrvSource 应为 nil")
+        XCTAssertNil(garminOnly.hrvMS)
+        XCTAssertEqual(garminOnly.hrvLastNightAvg, 36)
 
-        // HealthKit 无 HRV（hrvSource 默认 nil）的 upsert 不应抹掉已有口径
+        // HealthKit 无 HRV（hrvMS / hrvSource 均为 nil）的 upsert：
+        // 不写新口径、也不「恢复」Garmin 口径，且不清掉已落库的佳明 HRV
         _ = try repository.upsert(
             date: day, activeKcal: 200, sleepMinutes: 410, avgHR: 58, hrvMS: nil, syncedAt: day
         )
-        XCTAssertEqual(try repository.snapshot(for: day)?.hrvSource, "garmin-hrv")
+        let merged = try XCTUnwrap(repository.snapshot(for: day))
+        XCTAssertNil(merged.hrvSource, "无 HRV 的 HealthKit upsert 不得写入口径")
+        XCTAssertNil(merged.hrvMS)
+        XCTAssertEqual(merged.activeKcal, 200, "HealthKit 字段正常更新")
+        XCTAssertEqual(merged.hrvLastNightAvg, 36, "Garmin HRV 原样保留")
     }
 }
