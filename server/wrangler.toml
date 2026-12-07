@@ -1,0 +1,69 @@
+name = "foodjournal-api"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+# 顶层配置只用于本地开发（wrangler dev / d1 migrations --local）。
+# database_id 是占位值，禁止直接 `wrangler deploy`；远程环境必须显式 --env。
+# 资源对应的真实 ID 见下方 env 段，均为非密钥信息，可入库。
+
+[[d1_databases]]
+binding = "DB"
+database_name = "foodjournal-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "foodjournal-photos"
+
+[vars]
+ENVIRONMENT = "local"
+MAX_BATCH_RECORDS = "100"
+MAX_PAYLOAD_BYTES = "5242880"
+MAX_PHOTO_BYTES = "5242880"
+
+# ---------------- staging ----------------
+[env.staging]
+name = "foodjournal-api-staging"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "foodjournal-db-staging"
+database_id = "9b2e4019-a677-457f-869b-29150dfc555b"
+
+[[env.staging.r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "foodjournal-photos-staging"
+
+[env.staging.vars]
+ENVIRONMENT = "staging"
+MAX_BATCH_RECORDS = "100"
+MAX_PAYLOAD_BYTES = "5242880"
+MAX_PHOTO_BYTES = "5242880"
+
+[env.staging.observability]
+enabled = true
+
+# ---------------- production ----------------
+[env.production]
+name = "foodjournal-api"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "foodjournal-db-production"
+database_id = "aeef946b-2778-4422-aa4e-209b2fc272a8"
+
+[[env.production.r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "foodjournal-photos-production"
+
+[env.production.vars]
+ENVIRONMENT = "production"
+MAX_BATCH_RECORDS = "100"
+MAX_PAYLOAD_BYTES = "5242880"
+MAX_PHOTO_BYTES = "5242880"
+
+[env.production.observability]
+enabled = true
+
+# REGISTRATION_TOKEN / API_KEY_PEPPER 只在本地用 .dev.vars（已 gitignore），
+# 远程用 `wrangler secret put ... --env <staging|production>`。不要写进本文件。

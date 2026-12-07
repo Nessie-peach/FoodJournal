@@ -1,0 +1,1083 @@
+openapi: 3.1.0
+info:
+  title: FoodJournal Cloud API
+  version: 0.2.0
+  description: |
+    Sprint 2A：健康检查、匿名设备注册/轮换/撤销、只读 client key、/v1/me。
+    Sprint 2B1：`POST /v1/sync/push` 元数据上传（幂等批次、LWW、自然键、软删除）。
+    Sprint 2B2A：`PUT/GET/DELETE /v1/meals/{id}/photos/{index}` 照片二进制（私有 R2，sha256 命名）。
+    Sprint 2B2B：只读列表/详情（meals/weights/journals/advices/health-snapshots/workouts）、
+    `GET /v1/export` 全量导出、`DELETE /v1/account` 账户删除（硬删 D1 行 + R2 对象）。
+    claim/recovery、Web 管理后台、CORS、`/v1/stats` 聚合尚未实现（后续 Sprint）。
+    所有错误响应体为 `{ code, message, requestId }`。
+servers:
+  - url: http://127.0.0.1:8787
+    description: 本地 wrangler dev
+  - url: https://api.example.com
+    description: 生产（部署后替换）
+tags:
+  - name: system
+  - name: devices
+  - name: clients
+  - name: account
+  - name: sync
+  - name: photos
+  - name: read
+  - name: export
+paths:
+  /v1/health:
+    get:
+      tags: [system]
+      summary: 健康检查（无需鉴权）
+      operationId: getHealth
+      responses:
+        '200':
+          description: 服务正常
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, schemaVersion, serverTime, minAppVersion]
+                additionalProperties: false
+                properties:
+                  status: { type: string, const: ok }
+                  schemaVersion: { type: integer, example: 1 }
+                  serverTime: { type: string, format: date-time }
+                  minAppVersion: { type: string, example: '1.2' }
+
+  /v1/devices/register:
+    post:
+      tags: [devices]
+      summary: 创建匿名账户与设备（仅返回一次 apiKey）
+      operationId: registerDevice
+      parameters:
+        - name: X-Registration-Token
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 100, example: iPhone }
+                platform: { type: string, maxLength: 32, example: ios }
+                appVersion: { type: string, maxLength: 32, example: '1.2' }
+      responses:
+        '201':
+          description: 注册成功；apiKey 只在本次响应出现
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviceId, accountId, apiKey, apiKeyPrefix, scopes]
+                properties:
+                  deviceId: { type: string, format: uuid }
+                  accountId: { type: string, format: uuid }
+                  apiKey: { type: string, example: 'fjdev_<base64url>' }
+                  apiKeyPrefix: { type: string, example: 'fjdev_ab12' }
+                  scopes:
+                    type: array
+                    items: { type: string }
+                    example: [sync:write, read:self, clients:manage, account:delete]
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/devices/rotate:
+    post:
+      tags: [devices]
+      summary: 轮换设备 key（旧 key 立即失效）
+      operationId: rotateDeviceKey
+      security: [{ deviceKey: [] }]
+      responses:
+        '200':
+          description: 新 key（只在本次响应出现）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviceId, apiKey, apiKeyPrefix, rotatedAt]
+                properties:
+                  deviceId: { type: string, format: uuid }
+                  apiKey: { type: string }
+                  apiKeyPrefix: { type: string }
+                  rotatedAt: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/devices/revoke:
+    post:
+      tags: [devices]
+      summary: 撤销当前设备
+      operationId: revokeDevice
+      security: [{ deviceKey: [] }]
+      responses:
+        '200':
+          description: 已撤销
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviceId, revokedAt]
+                properties:
+                  deviceId: { type: string, format: uuid }
+                  revokedAt: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/me:
+    get:
+      tags: [account]
+      summary: 当前凭据对应的账户/主体/scope
+      operationId: getMe
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      responses:
+        '200':
+          description: 账户与主体信息（不含完整 key）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, principal, scopes]
+                properties:
+                  account:
+                    type: object
+                    required: [id, type, createdAt]
+                    properties:
+                      id: { type: string, format: uuid }
+                      type: { type: string, enum: [anonymous, user] }
+                      createdAt: { type: string, format: date-time }
+                  principal:
+                    oneOf:
+                      - type: object
+                        required: [type, id, keyPrefix, createdAt]
+                        properties:
+                          type: { type: string, const: device }
+                          id: { type: string, format: uuid }
+                          keyPrefix: { type: string, example: 'fjdev_ab12' }
+                          name: { type: [string, 'null'] }
+                          platform: { type: [string, 'null'] }
+                          appVersion: { type: [string, 'null'] }
+                          createdAt: { type: string, format: date-time }
+                          lastSeenAt: { type: [string, 'null'], format: date-time }
+                      - type: object
+                        required: [type, id, keyPrefix, name, createdAt]
+                        properties:
+                          type: { type: string, const: client }
+                          id: { type: string, format: uuid }
+                          keyPrefix: { type: string, example: 'fjread_ab12' }
+                          name: { type: string }
+                          createdAt: { type: string, format: date-time }
+                          lastUsedAt: { type: [string, 'null'], format: date-time }
+                  scopes:
+                    type: array
+                    items: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/clients:
+    post:
+      tags: [clients]
+      summary: 创建只读 client key（需设备 key 且具备 clients:manage）
+      operationId: createClient
+      security: [{ deviceKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, maxLength: 100, example: my-mac }
+                scopes:
+                  type: array
+                  maxItems: 5
+                  items:
+                    type: string
+                    enum: [read:meals, read:health, read:journal, read:advice, read:photos]
+                  description: 省略时默认全部只读 scope；只读之外的值返回 422
+      responses:
+        '201':
+          description: client 创建成功（apiKey 只出现一次）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clientId, name, apiKey, apiKeyPrefix, scopes, createdAt]
+                properties:
+                  clientId: { type: string, format: uuid }
+                  name: { type: string }
+                  apiKey: { type: string, example: 'fjread_<base64url>' }
+                  apiKeyPrefix: { type: string, example: 'fjread_ab12' }
+                  scopes:
+                    type: array
+                    items: { type: string }
+                  createdAt: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    get:
+      tags: [clients]
+      summary: 列出 client key（只显示前缀）
+      operationId: listClients
+      security: [{ deviceKey: [] }]
+      parameters:
+        - name: includeRevoked
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: client 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clients]
+                properties:
+                  clients:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, keyPrefix, scopes, createdAt, lastUsedAt, revokedAt]
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string }
+                        keyPrefix: { type: string }
+                        scopes:
+                          type: array
+                          items: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        lastUsedAt: { type: [string, 'null'], format: date-time }
+                        revokedAt: { type: [string, 'null'], format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/clients/{id}:
+    delete:
+      tags: [clients]
+      summary: 撤销 client key
+      operationId: revokeClient
+      security: [{ deviceKey: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 已撤销（重复撤销幂等，仍返回 200）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [clientId, revokedAt]
+                properties:
+                  clientId: { type: string, format: uuid }
+                  revokedAt: { type: [string, 'null'], format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/sync/push:
+    post:
+      tags: [sync]
+      summary: 上传一批元数据变更（幂等批次、LWW、自然键、软删除）
+      operationId: pushSyncChanges
+      security:
+        - deviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPushRequest'
+      responses:
+        '200':
+          description: 批次已接收；同一 batchId 重放返回首次响应
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPushResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /v1/meals:
+    get:
+      tags: [read]
+      summary: 餐食列表（items + 照片元数据，游标分页）
+      operationId: listMeals
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:meals`，否则 403。
+        按 `businessDay DESC, id DESC` 排序；软删的餐食不返回。
+        照片只给元数据 + 相对 URL，不含 R2 key 或二进制。`account_id` 只来自鉴权上下文。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/BusinessDayFrom'
+        - $ref: '#/components/parameters/BusinessDayTo'
+      responses:
+        '200':
+          description: 餐食分页
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Meal' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/meals/{id}:
+    get:
+      tags: [read]
+      summary: 餐食详情（items + 照片元数据）
+      operationId: getMeal
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:meals`。
+        不存在 / 跨账户 / 已软删一律返回同一个 404 错误体（不泄露存在性）。
+        `data` 为对象（同一 envelope 前缀，没有 `page`）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 餐食详情
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ItemEnvelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/Meal' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/weights:
+    get:
+      tags: [read]
+      summary: 体重列表（游标分页，from/to 过滤）
+      operationId: listWeights
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:health`。
+        按 `occurredAt DESC, id DESC` 排序；`from` 含、`to` 排他。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/FromInstant'
+        - $ref: '#/components/parameters/ToInstant'
+      responses:
+        '200':
+          description: 体重分页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Weight' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/journals:
+    get:
+      tags: [read]
+      summary: 小记列表（游标分页，业务日过滤）
+      operationId: listJournals
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:journal`。
+        按 `businessDay DESC, id DESC` 排序；业务日由 App 计算上传，服务端不重算时区。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/BusinessDayFrom'
+        - $ref: '#/components/parameters/BusinessDayTo'
+      responses:
+        '200':
+          description: 小记分页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Journal' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/advices:
+    get:
+      tags: [read]
+      summary: 每日建议列表（游标分页，业务日 + channel 过滤）
+      operationId: listAdvices
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:advice`。
+        按 `businessDay DESC, id DESC` 排序；`channel=journal|exercise`。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/BusinessDayFrom'
+        - $ref: '#/components/parameters/BusinessDayTo'
+        - $ref: '#/components/parameters/AdviceChannel'
+      responses:
+        '200':
+          description: 建议分页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Advice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/health-snapshots:
+    get:
+      tags: [read]
+      summary: 健康快照列表（含同日 workouts）
+      operationId: listHealthSnapshots
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:health`。
+        按 `date DESC, id DESC` 排序；`healthKit`/`garmin` 解析为对象，JSON 损坏时降级为 null。
+        内嵌 `workouts` 是同一归属日（UTC 自然日）的运动，跨账户不会串数据。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/FromInstant'
+        - $ref: '#/components/parameters/ToInstant'
+      responses:
+        '200':
+          description: 健康快照分页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/HealthSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/workouts:
+    get:
+      tags: [read]
+      summary: 运动列表（游标分页，from/to 过滤）
+      operationId: listWorkouts
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需 `read:health`。
+        按 `startAt DESC, id DESC` 排序。
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/FromInstant'
+        - $ref: '#/components/parameters/ToInstant'
+      responses:
+        '200':
+          description: 运动分页
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ReadEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/Workout' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/export:
+    get:
+      tags: [export]
+      summary: 全量导出（不含照片二进制/凭据）
+      operationId: exportAccountData
+      security: [{ deviceKey: [] }, { clientKey: [] }]
+      description: |
+        设备 key 需 `read:self`；client key 需**全部** 5 个读 scope
+        （read:meals/read:health/read:journal/read:advice/read:photos），否则 403。
+        不含设备/client key、token 哈希、Garmin 凭据、account_id 或 R2 key；
+        照片只给元数据 + 相对 URL（永不内联二进制）。不分页（MVP 全量，流式留 Sprint 2C）。
+      parameters:
+        - name: includeDeleted
+          in: query
+          required: false
+          description: 默认 false；true 时包含软删墓碑，并在每条记录上带 `deletedAt`（未删为 null）。
+          schema: { type: boolean, default: false }
+        - name: includePhotos
+          in: query
+          required: false
+          description: 默认 false；当前 false/true 输出相同（只给元数据 + URL，不内联二进制）。
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: 全量数据
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExportResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/account:
+    delete:
+      tags: [account]
+      summary: 删除账户（硬删 D1 行 + R2 对象）
+      operationId: deleteAccount
+      security: [{ deviceKey: [] }]
+      description: |
+        设备 key + `account:delete`；只能删除自己的账户（client key 403）。
+        先删除 `{account_id}/` 前缀下的 R2 对象，再用一个 D1 batch 删除该账户的全部业务行与凭据行。
+        R2 清理失败返回可重试的 500 且不动 D1。成功后旧设备/client key 立即 401，重复删除同样 401。
+      responses:
+        '200':
+          description: 已删除（硬删，不做墓碑）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeleteAccountResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /v1/meals/{id}/photos/{index}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: 餐食 UUID（必须属于当前账户且未软删）
+        schema: { type: string }
+      - name: index
+        in: path
+        required: true
+        description: 照片下标，只能是 0–4；其他值 422
+        schema: { type: integer, minimum: 0, maximum: 4 }
+    put:
+      tags: [photos]
+      summary: 上传或替换一张照片（设备 key + sync:write）
+      operationId: putMealPhoto
+      security: [{ deviceKey: [] }]
+      parameters:
+        - name: X-Content-SHA256
+          in: header
+          required: false
+          description: 可选；提供时必须等于服务端计算的 SHA-256（64 lowercase hex）
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        description: 原始二进制字节（≤ MAX_PHOTO_BYTES，默认 5MB）
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: 上传成功；同 index 同 sha256 重传为幂等 200（不重写 R2）
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MealPhotoResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    get:
+      tags: [photos]
+      summary: 读取照片原始字节
+      description: |
+        设备 key 需 `read:self` 或 `read:photos`；client key 必须带 `read:photos`。
+        响应头含 `ETag: "<sha256>"` 与 `Cache-Control: private, max-age=3600`；不支持 Range。
+      operationId: getMealPhoto
+      security:
+        - deviceKey: []
+        - clientKey: []
+      responses:
+        '200':
+          description: 照片原始字节
+          headers:
+            Content-Type:
+              schema: { type: string, example: image/jpeg }
+            ETag:
+              schema: { type: string, example: '"<64 hex>"' }
+            Cache-Control:
+              schema: { type: string, example: private, max-age=3600 }
+            Content-Disposition:
+              schema: { type: string, example: inline }
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+            image/png:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    delete:
+      tags: [photos]
+      summary: 删除一张照片（D1 行 + R2 对象，设备 key + sync:write）
+      operationId: deleteMealPhoto
+      security: [{ deviceKey: [] }]
+      responses:
+        '204':
+          description: 已删除；照片本来就不存在时同样返回 204（幂等，无 body）
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: 每页条数；默认 100，最大 200。
+      schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: 上一页的 `page.nextCursor`（不透明 base64url；与资源类型绑定）。
+      schema: { type: string }
+    BusinessDayFrom:
+      name: businessDayFrom
+      in: query
+      required: false
+      description: 业务日起点（含），`YYYY-MM-DD`。
+      schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+    BusinessDayTo:
+      name: businessDayTo
+      in: query
+      required: false
+      description: 业务日终点（排他），`YYYY-MM-DD`。
+      schema: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+    FromInstant:
+      name: from
+      in: query
+      required: false
+      description: 时间起点（含），ISO8601 必须带时区。
+      schema: { type: string, format: date-time }
+    ToInstant:
+      name: to
+      in: query
+      required: false
+      description: 时间终点（排他），ISO8601 必须带时区。
+      schema: { type: string, format: date-time }
+    AdviceChannel:
+      name: channel
+      in: query
+      required: false
+      description: 建议渠道；其他值 400。
+      schema: { type: string, enum: [journal, exercise] }
+  securitySchemes:
+    deviceKey:
+      type: http
+      scheme: bearer
+      description: 设备 key，格式 `fjdev_<base64url>`（可写）
+    clientKey:
+      type: http
+      scheme: bearer
+      description: 只读 client key，格式 `fjread_<base64url>`
+  schemas:
+    ReadEnvelope:
+      type: object
+      required: [schemaVersion, generatedAt, timeZone, businessDayBoundaryHour, data, page]
+      description: 列表响应统一 envelope（详情用 `ItemEnvelope`，没有 `page`）。
+      properties:
+        schemaVersion: { type: integer, enum: [1] }
+        generatedAt: { type: string, format: date-time }
+        timeZone:
+          type: string
+          const: UTC
+          description: 服务端不重算客户端时区；businessDay 由 App 计算上传。
+        businessDayBoundaryHour:
+          type: integer
+          const: 4
+          description: 业务日边界（凌晨 4 点），仅告知客户端约定。
+        data:
+          type: array
+          items: {}
+        page:
+          type: object
+          required: [limit, nextCursor]
+          properties:
+            limit: { type: integer, minimum: 1, maximum: 200 }
+            nextCursor:
+              type: [string, 'null']
+              description: 不透明游标；null 表示没有下一页。
+    ItemEnvelope:
+      type: object
+      required: [schemaVersion, generatedAt, timeZone, businessDayBoundaryHour, data]
+      description: 详情响应 envelope（`data` 为对象，没有 `page`）。
+      properties:
+        schemaVersion: { type: integer, enum: [1] }
+        generatedAt: { type: string, format: date-time }
+        timeZone: { type: string, const: UTC }
+        businessDayBoundaryHour: { type: integer, const: 4 }
+        data: {}
+    FoodItem:
+      type: object
+      required: [id, name, calories, protein, carbs, fat, source]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        calories: { type: number }
+        protein: { type: number }
+        carbs: { type: number }
+        fat: { type: number }
+        source: { type: [string, 'null'] }
+    MealPhoto:
+      type: object
+      required: [index, contentType, sizeBytes, sha256, url]
+      description: 照片元数据；二进制在私有 R2，读取响应不含 R2 key 或二进制。
+      properties:
+        index: { type: integer, minimum: 0, maximum: 4 }
+        contentType: { type: string, enum: [image/jpeg, image/png] }
+        sizeBytes: { type: integer, minimum: 1, maximum: 5242880 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        url:
+          type: string
+          description: 相对路径（不是公开 URL）；取二进制要带 key 请求。
+          example: /v1/meals/00000000-0000-4000-8000-000000000001/photos/0
+    Meal:
+      type: object
+      required: [id, occurredAt, businessDay, mealType, name, items, photos, clientUpdatedAt, serverUpdatedAt]
+      properties:
+        id: { type: string }
+        occurredAt: { type: string, format: date-time }
+        businessDay: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        mealType: { type: string }
+        name: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/FoodItem' }
+        photos:
+          type: array
+          items: { $ref: '#/components/schemas/MealPhoto' }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅 `/v1/export?includeDeleted=true` 时出现。
+    Weight:
+      type: object
+      required: [id, occurredAt, weightKg, clientUpdatedAt, serverUpdatedAt]
+      properties:
+        id: { type: string }
+        occurredAt: { type: string, format: date-time }
+        weightKg: { type: number }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅导出 includeDeleted=true 时出现。
+    Journal:
+      type: object
+      required: [id, businessDay, date, text, clientUpdatedAt, serverUpdatedAt]
+      properties:
+        id: { type: string }
+        businessDay: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        date: { type: string, format: date-time }
+        text: { type: string }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅导出 includeDeleted=true 时出现。
+    Advice:
+      type: object
+      required: [id, businessDay, date, content, generatedAt, modelTag, channel, clientUpdatedAt, serverUpdatedAt]
+      properties:
+        id: { type: string }
+        businessDay: { type: string, pattern: '^\d{4}-\d{2}-\d{2}$' }
+        date: { type: string, format: date-time }
+        content: { type: string }
+        generatedAt: { type: string, format: date-time }
+        modelTag: { type: string }
+        channel: { type: string, enum: [journal, exercise] }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅导出 includeDeleted=true 时出现。
+    Workout:
+      type: object
+      required: [id, uuid, activityType, durationMinutes, energyKcal, startAt, clientUpdatedAt, serverUpdatedAt]
+      properties:
+        id: { type: string }
+        uuid: { type: string }
+        activityType: { type: string }
+        durationMinutes: { type: number }
+        energyKcal: { type: [number, 'null'] }
+        startAt: { type: string, format: date-time }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅导出 includeDeleted=true 时出现。
+    HealthSnapshot:
+      type: object
+      required: [id, date, healthKit, garmin, workouts, syncedAt, clientUpdatedAt, serverUpdatedAt]
+      description: |
+        `healthKit` / `garmin` 是 push 上传的 JSON 对象；缺失或 JSON 损坏时为 null（不 500）。
+        `workouts` 是同一归属日的运动。
+      properties:
+        id: { type: string }
+        date: { type: string, format: date-time }
+        healthKit:
+          type: [object, 'null']
+          additionalProperties: true
+        garmin:
+          type: [object, 'null']
+          additionalProperties: true
+        workouts:
+          type: array
+          items: { $ref: '#/components/schemas/Workout' }
+        syncedAt: { type: string, format: date-time }
+        clientUpdatedAt: { type: string, format: date-time }
+        serverUpdatedAt: { type: string, format: date-time }
+        deletedAt:
+          type: [string, 'null']
+          description: 仅导出 includeDeleted=true 时出现。
+    ExportResponse:
+      type: object
+      required: [schemaVersion, generatedAt, timeZone, businessDayBoundaryHour, data]
+      description: 全量导出；不含凭据、account_id、R2 key 或照片二进制。
+      properties:
+        schemaVersion: { type: integer, enum: [1] }
+        generatedAt: { type: string, format: date-time }
+        timeZone: { type: string, const: UTC }
+        businessDayBoundaryHour: { type: integer, const: 4 }
+        data:
+          type: object
+          required: [meals, weights, journals, advices, healthSnapshots, workouts]
+          properties:
+            meals:
+              type: array
+              items: { $ref: '#/components/schemas/Meal' }
+            weights:
+              type: array
+              items: { $ref: '#/components/schemas/Weight' }
+            journals:
+              type: array
+              items: { $ref: '#/components/schemas/Journal' }
+            advices:
+              type: array
+              items: { $ref: '#/components/schemas/Advice' }
+            healthSnapshots:
+              type: array
+              items: { $ref: '#/components/schemas/HealthSnapshot' }
+            workouts:
+              type: array
+              items: { $ref: '#/components/schemas/Workout' }
+    DeleteAccountResponse:
+      type: object
+      required: [deleted, accountId]
+      properties:
+        deleted: { type: boolean, const: true }
+        accountId: { type: string, format: uuid }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - conflict
+            - unsupported_media_type
+            - payload_too_large
+            - validation_failed
+            - rate_limited
+            - internal_error
+            - not_implemented
+        message: { type: string }
+        requestId: { type: string }
+    SyncPushRequest:
+      type: object
+      required: [batchId, sentAt, schemaVersion, changes]
+      properties:
+        batchId: { type: string, format: uuid }
+        sentAt: { type: string, format: date-time }
+        schemaVersion: { type: integer, enum: [1] }
+        changes:
+          type: object
+          required: [meals, weights, journals, advices, healthSnapshots, workouts, deletions]
+          properties:
+            meals: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            weights: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            journals: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            advices: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            healthSnapshots: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            workouts: { type: array, items: { $ref: '#/components/schemas/SyncEntity' } }
+            deletions:
+              type: array
+              items:
+                type: object
+                required: [entityType, id, clientUpdatedAt]
+                properties:
+                  entityType:
+                    type: string
+                    enum: [meal, weight, journal, advice, healthSnapshot, workout]
+                  id: { type: string }
+                  clientUpdatedAt: { type: string, format: date-time }
+          additionalProperties: false
+    SyncEntity:
+      type: object
+      additionalProperties: true
+      description: |
+        实体字段见 `server/README.md` 与 iOS `CloudDTO`。日期均为 ISO8601；
+        每条带 `clientUpdatedAt`（workouts 使用批次 `sentAt` 做 LWW）。
+    SyncAcceptedCounts:
+      type: object
+      required: [meals, weights, journals, advices, healthSnapshots, workouts, deletions]
+      properties:
+        meals: { type: integer }
+        weights: { type: integer }
+        journals: { type: integer }
+        advices: { type: integer }
+        healthSnapshots: { type: integer }
+        workouts: { type: integer }
+        deletions: { type: integer }
+    SyncPushResponse:
+      type: object
+      required: [batchId, accepted, skipped, conflicts, serverTime]
+      properties:
+        batchId: { type: string, format: uuid }
+        accepted: { $ref: '#/components/schemas/SyncAcceptedCounts' }
+        skipped: { type: integer }
+        conflicts: { type: integer }
+        serverTime: { type: string, format: date-time }
+    MealPhotoResponse:
+      type: object
+      required: [mealId, index, contentType, sizeBytes, sha256]
+      description: 照片元数据；二进制在私有 R2，不返回 key 或 URL。
+      properties:
+        mealId: { type: string }
+        index: { type: integer, minimum: 0, maximum: 4 }
+        contentType: { type: string, enum: [image/jpeg, image/png] }
+        sizeBytes: { type: integer, minimum: 1, maximum: 5242880 }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+  responses:
+    BadRequest:
+      description: 请求格式错误
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: 缺少/无效/已撤销的 key
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, example: Bearer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: scope 不足，或 client key 调用了设备端点
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: 资源不存在或不属于当前账户
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationFailed:
+      description: 字段校验失败
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PayloadTooLarge:
+      description: 请求体或批次条数超过限制
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnsupportedMediaType:
+      description: 照片 Content-Type 不是 image/jpeg 或 image/png
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: 触发限流
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: 服务端错误；账户删除时 R2 清理失败会返回可重试的 500（D1 未改动）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
