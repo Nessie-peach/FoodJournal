@@ -106,22 +106,33 @@ struct HomeView: View {
         UIImagePickerController.isSourceTypeAvailable(.camera)
     }
 
-    init(selectedTab: Binding<AppTab>) {
+    /// 业务日锚点（R1）：`@Query` 区间在 init 固化，body 里还要把它传给
+    /// `ExerciseView` 与 `.id(...)`，所以必须存成属性，不能只做 init 参数。
+    /// 语义固定为「业务日锚点（当天 00:00）」，init 时归一一次；跨 04:00 由上层换锚点重建。
+    private let businessDayAnchor: Date
+
+    init(selectedTab: Binding<AppTab>, businessDayAnchor: Date) {
         _selectedTab = selectedTab
         let calendar = Calendar.current
-        // 今日业务日区间（04:00 分界：当天 04:00 → 次日 04:00）
-        let businessRange = LogicalDay.businessDayRange(of: .now, calendar: calendar)
-        let start = businessRange.start
-        let end = businessRange.end
+        // 契约：入参已是业务日锚点（00:00）。这里只做 startOfDay 归一，
+        // **不再**调 `LogicalDay.businessDay(of:)`——锚点 hour = 0 会被 04:00 分界再减一天（B1）。
+        let todayAnchor = calendar.startOfDay(for: businessDayAnchor)
+        self.businessDayAnchor = todayAnchor
+        // 今日业务日区间：唯一实现 LogicalDay.todayQueryRange(anchor:)
+        let todayRange = LogicalDay.todayQueryRange(anchor: todayAnchor, calendar: calendar)
+        let start = todayRange.lowerBound
+        let end = todayRange.upperBound
         _todayMeals = Query(
             filter: #Predicate<Meal> { meal in
                 meal.date >= start && meal.date < end
             },
             sort: [SortDescriptor(\.date, order: .reverse)]
         )
-        // 今日消耗快照：快照按自然日 key 存取，凌晨窗口（00:00–04:00）取前一自然日（方案 A）
-        let burnDayStart = LogicalDay.burnSnapshotDay(for: .now, calendar: calendar)
-        let burnDayEnd = calendar.date(byAdding: .day, value: 1, to: burnDayStart) ?? burnDayStart
+        // 今日消耗快照：快照按自然日 key 存取；业务日锚点的自然日即当日消耗日
+        //（凌晨窗口下业务日锚点 = 前一自然日，与 burnSnapshotDay 结论一致）
+        let burnDayRange = LogicalDay.calendarDayRange(forAnchor: todayAnchor, calendar: calendar)
+        let burnDayStart = burnDayRange.lowerBound
+        let burnDayEnd = burnDayRange.upperBound
         _todaySnapshots = Query(
             filter: #Predicate<DailyHealthSnapshot> { snapshot in
                 snapshot.date >= burnDayStart && snapshot.date < burnDayEnd
@@ -130,7 +141,6 @@ struct HomeView: View {
         )
         // 近三个业务日（趋势表卡）：最早业务日锚点前推 2 个日历日；
         // 查询起点用自然日 0 点（略宽于业务日 04:00，归属由 TrendPreview 按业务日判定）
-        let todayAnchor = LogicalDay.businessDay(of: .now, calendar: calendar)
         let threeDayAnchor = calendar.date(byAdding: .day, value: -2, to: todayAnchor) ?? todayAnchor
         let threeDayStart = calendar.startOfDay(for: threeDayAnchor)
         _recentMeals = Query(
@@ -181,7 +191,9 @@ struct HomeView: View {
             case .diet:
                 dietList
             case .exercise:
-                ExerciseView(selectedTab: $selectedTab)
+                // R1：与今日页共用业务日锚点，跨 04:00 时整页重建、@Query 重新取数
+                ExerciseView(selectedTab: $selectedTab, businessDayAnchor: businessDayAnchor)
+                    .id(businessDayAnchor)
             }
         }
         .navigationTitle("")
@@ -361,7 +373,9 @@ struct HomeView: View {
 
             Section {
                 CalorieGapCard(
-                    totalBurnedKcal: todaySnapshots.first.map { $0.activeKcal + $0.restingKcal },
+                    // R4：只有存在 HealthKit 数据时才把快照当作消耗；Garmin-only 显示「待同步」而不是 0
+                    totalBurnedKcal: todaySnapshots.first(where: { $0.hasHealthKitData })
+                        .map { $0.activeKcal + $0.restingKcal },
                     consumedKcal: todayMeals.reduce(0) { $0 + $1.totalCalories },
                     goalKcal: gapGoalKcal,
                     isGarminSyncing: SyncStatusStore.shared.isSyncing
@@ -417,11 +431,12 @@ struct HomeView: View {
         weightRecords.max { $0.date < $1.date }?.weightKg
     }
 
-    /// 近 7 个业务日均总消耗（activeKcal + restingKcal）
+    /// 近 7 个业务日均总消耗（activeKcal + restingKcal）。
+    /// 用页面锚点而非 `.now`：跨 04:00 重建前，body 重算不会和数据区间错位。
     private var avgBurn7d: Double? {
         averageBurn(
             snapshots: weekSnapshots,
-            anchorDay: LogicalDay.businessDay(of: .now)
+            anchorDay: businessDayAnchor
         )
     }
 
@@ -1163,6 +1178,10 @@ private struct PhotoConfirmView: View {
 }
 
 #Preview {
-    HomeView(selectedTab: .constant(.home))
-        .modelContainer(for: [Meal.self, FoodItem.self, WeightRecord.self, DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self], inMemory: true)
+    // 显式传入业务日锚点：参数不再有 `.now` 默认值（`.now` 是时刻，不是锚点）
+    HomeView(
+        selectedTab: .constant(.home),
+        businessDayAnchor: LogicalDay.businessDay(of: .now)
+    )
+    .modelContainer(for: [Meal.self, FoodItem.self, WeightRecord.self, DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self], inMemory: true)
 }

@@ -5,7 +5,11 @@ import Charts
 /// 统计页：日/周/月三粒度联动，模块①摄入 vs 消耗 ②睡眠 ③运动
 struct StatsView: View {
     @State private var granularity: StatsGranularity = .day
-    @State private var anchorDate: Date = .now
+    /// 选中日期＝业务日锚点（00:00）。初始取当前业务日锚点：
+    /// 凌晨 00:00–04:00 的 `.now` 属于前一业务日，若直接传时刻会被 `.day` 的
+    /// startOfDay 归一成「未来业务日」。DatePicker 返回值带时分也没关系，
+    /// `StatsAggregation.dateRange` 的 `.day` 分支会再 startOfDay 归一。
+    @State private var anchorDate: Date = LogicalDay.businessDay(of: .now)
     @State private var showDatePicker = false
 
     @Query(sort: \Meal.date) private var meals: [Meal]

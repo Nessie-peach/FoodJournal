@@ -16,8 +16,9 @@ enum StatsAggregation {
     // MARK: - 区间
 
     /// 统计区间：半开 [start, end) + 区间内逐业务日锚点列表。
-    /// 日粒度的 [start, end) 为业务日区间（锚点日 04:00 → 次日 04:00）；
-    /// 周/月粒度 start/end 保持自然边界（00:00），数据归属由 dailyPoints 按业务日判定。
+    /// 日粒度的 anchor 是**业务日锚点**（该业务日 00:00），[start, end) 为
+    /// 锚点日 04:00 → 次日 04:00；周/月粒度 anchor 是界面选中的自然日时刻，
+    /// start/end 保持自然边界（00:00），数据归属由 dailyPoints 按业务日判定。
     struct DayRange {
         let start: Date
         let end: Date
@@ -32,11 +33,13 @@ enum StatsAggregation {
         calendar.firstWeekday = 2 // 周一为一周起点
         switch granularity {
         case .day:
-            // 业务日区间：锚点日 04:00 至次日 04:00
-            let businessDay = LogicalDay.businessDay(of: anchor, calendar: calendar)
-            let businessRange = LogicalDay.businessDayRange(of: anchor, calendar: calendar)
+            // 业务日锚点语义：DatePicker 可能带时分，先 startOfDay 归一；
+            // 再用 forAnchor 取 [锚点日 04:00, 次日 04:00)。
+            // **不能**用 businessDayRange(of: anchor)：00:00 会命中 hour < 4 再减一天（B2）。
+            let dayAnchor = calendar.startOfDay(for: anchor)
+            let businessRange = LogicalDay.businessDayRange(forAnchor: dayAnchor, calendar: calendar)
             return DayRange(
-                start: businessRange.start, end: businessRange.end, days: [businessDay]
+                start: businessRange.start, end: businessRange.end, days: [dayAnchor]
             )
         case .week:
             let start = calendar.dateInterval(of: .weekOfYear, for: anchor)?.start
@@ -72,14 +75,27 @@ enum StatsAggregation {
         }
     }
 
-    /// 「›」是否可用：下一区间的业务日不得超过当前业务日（今天所在区间仍可查看）
+    /// 「›」是否可用：下一区间的**自然日起点**不得超过今天。
+    /// 用区间起点比较，避免对 00:00 业务日锚点再走 `businessDay(of:)` 被 04:00 分界
+    /// 二次前移一天（锚点语义下会把「今天」误判为可继续前进）。
     static func canStepForward(
         from anchor: Date, granularity: StatsGranularity, calendar: Calendar = .current, now: Date = .now
     ) -> Bool {
+        var calendar = calendar
+        calendar.firstWeekday = 2
         let next = steppedDate(anchor, granularity: granularity, delta: 1, calendar: calendar)
-        let nextDay = LogicalDay.businessDay(of: next, calendar: calendar)
-        let todayDay = LogicalDay.businessDay(of: now, calendar: calendar)
-        return nextDay <= todayDay
+        let nextStart: Date
+        switch granularity {
+        case .day:
+            nextStart = calendar.startOfDay(for: next)
+        case .week:
+            nextStart = calendar.dateInterval(of: .weekOfYear, for: next)?.start
+                ?? calendar.startOfDay(for: next)
+        case .month:
+            nextStart = calendar.dateInterval(of: .month, for: next)?.start
+                ?? calendar.startOfDay(for: next)
+        }
+        return nextStart <= calendar.startOfDay(for: now)
     }
 
     /// 导航行区间文字：日「10月1日 周三」（业务日锚点）；周「9月28日–10月4日」；月「2026年10月」
@@ -90,8 +106,10 @@ enum StatsAggregation {
         calendar.firstWeekday = 2
         switch granularity {
         case .day:
+            // 与 `.day` 区间同一锚点语义：anchor 即业务日锚点（DatePicker 传 00:00），
+            // 不再走 businessDay(of:) 二次前移一天。
             return formatted(
-                LogicalDay.businessDay(of: anchor, calendar: calendar),
+                calendar.startOfDay(for: anchor),
                 format: "M月d日 EEE", calendar: calendar
             )
         case .week:
@@ -126,7 +144,9 @@ enum StatsAggregation {
     }
 
     /// 逐日摄入/消耗/睡眠，与 days 一一对应（缺失日补零/nil，x 轴连续不跳日期）。
-    /// 餐按业务日归属（凌晨 04:00 前算前一业务日）；快照按自然日 key 匹配
+    /// 餐按业务日归属（凌晨 04:00 前算前一业务日）；快照按自然日 key 匹配。
+    /// 消耗/睡眠只取有 HealthKit 数据的快照：Garmin-only 快照的 HealthKit 字段为 0，
+    /// 不能当作真实消耗（R4）；佳明睡眠分期（deep/rem）照旧透传供展示。
     static func dailyPoints(
         meals: [Meal], snapshots: [DailyHealthSnapshot], days: [Date], calendar: Calendar = .current
     ) -> [DailyPoint] {
@@ -136,13 +156,14 @@ enum StatsAggregation {
             }
             let intake = dayMeals.reduce(0) { $0 + $1.totalCalories }
             let snapshot = snapshots.first { calendar.isDate($0.date, inSameDayAs: day) }
+            let healthKitSnapshot = (snapshot?.hasHealthKitData ?? false) ? snapshot : nil
             return DailyPoint(
                 day: day,
                 intakeKcal: intake,
-                burnKcal: snapshot.map { $0.activeKcal + $0.restingKcal },
-                sleepMinutes: snapshot.map { $0.sleepMinutes },
-                sleepStart: snapshot?.sleepStart,
-                sleepEnd: snapshot?.sleepEnd,
+                burnKcal: healthKitSnapshot.map { $0.activeKcal + $0.restingKcal },
+                sleepMinutes: healthKitSnapshot.map { $0.sleepMinutes },
+                sleepStart: healthKitSnapshot?.sleepStart,
+                sleepEnd: healthKitSnapshot?.sleepEnd,
                 deepSleepMin: snapshot?.deepSleepMin,
                 remSleepMin: snapshot?.remSleepMin
             )

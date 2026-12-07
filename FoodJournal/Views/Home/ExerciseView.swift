@@ -40,13 +40,15 @@ struct ExerciseView: View {
         return config.isEndpointConfigured && config.isModelConfigured && KeychainStore.advice.hasStoredKey
     }
 
-    init(selectedTab: Binding<AppTab>) {
+    init(selectedTab: Binding<AppTab>, businessDayAnchor: Date) {
         _selectedTab = selectedTab
         let calendar = Calendar.current
-        // 今日快照：快照按自然日 key 存取，凌晨窗口（00:00–04:00）取前一自然日（方案 A），
-        // 与 HomeView 缺口卡消耗口径一致
-        let burnDayStart = LogicalDay.burnSnapshotDay(for: .now, calendar: calendar)
-        let end = calendar.date(byAdding: .day, value: 1, to: burnDayStart) ?? burnDayStart
+        // 契约：入参已是业务日锚点（00:00）。快照按自然日 key 存取，锚点日即消耗日；
+        // 只做 startOfDay 归一，不再调 `businessDay(of:)`（否则 00:00 会被二次减一天）。
+        let anchorDay = calendar.startOfDay(for: businessDayAnchor)
+        let todayRange = LogicalDay.calendarDayRange(forAnchor: anchorDay, calendar: calendar)
+        let burnDayStart = todayRange.lowerBound
+        let end = todayRange.upperBound
         _todaySnapshots = Query(
             filter: #Predicate<DailyHealthSnapshot> { snapshot in
                 snapshot.date >= burnDayStart && snapshot.date < end
@@ -71,7 +73,7 @@ struct ExerciseView: View {
                     .padding(.horizontal, 16)
 
                 Group {
-                    if let snapshot = todaySnapshot {
+                    if let snapshot = todaySnapshot, snapshot.hasAnyData {
                         cards(for: snapshot)
                     } else {
                         emptyState
@@ -139,20 +141,23 @@ struct ExerciseView: View {
             ) {
                 HealthMetricCard(
                     icon: "flame.fill", title: "活动消耗", tint: .orange,
-                    value: "\(Int(snapshot.activeKcal.rounded()))", unit: "千卡",
+                    value: healthKitActiveKcalText(snapshot),
+                    unit: snapshot.activeKcal > 0 ? "千卡" : nil,
+                    footnote: healthKitFootnote(snapshot),
                     showsSpinner: isGarminSyncing
                 )
                 HealthMetricCard(
                     icon: "bed.double.fill", title: "睡眠", tint: .indigo,
-                    value: HealthCardFormat.sleepText(minutes: snapshot.sleepMinutes),
+                    value: snapshot.sleepMinutes > 0 ? HealthCardFormat.sleepText(minutes: snapshot.sleepMinutes) : "—",
                     unit: nil,
-                    footnote: sleepFootnote(snapshot),
+                    footnote: sleepFootnote(snapshot) ?? healthKitFootnote(snapshot),
                     showsSpinner: isGarminSyncing
                 )
                 HealthMetricCard(
                     icon: "heart.fill", title: "平均心率", tint: .pink,
                     value: HealthCardFormat.heartText(bpm: snapshot.avgHR),
                     unit: snapshot.avgHR > 0 ? "次/分" : nil,
+                    footnote: snapshot.avgHR > 0 ? nil : healthKitFootnote(snapshot),
                     showsSpinner: isGarminSyncing
                 )
                 HealthMetricCard(
@@ -205,6 +210,17 @@ struct ExerciseView: View {
 
     private var yesterdaySnapshot: DailyHealthSnapshot? {
         yesterdaySnapshots.first
+    }
+
+    /// 活动消耗文本：无 HealthKit 数据（Garmin-only 快照）显示「—」，不把 0 当真实值（R4）
+    private func healthKitActiveKcalText(_ snapshot: DailyHealthSnapshot) -> String {
+        guard snapshot.activeKcal > 0 else { return "—" }
+        return "\(Int(snapshot.activeKcal.rounded()))"
+    }
+
+    /// HealthKit 卡片缺少 HealthKit 数据时的脚注；有数据返回 nil
+    private func healthKitFootnote(_ snapshot: DailyHealthSnapshot) -> String? {
+        snapshot.hasHealthKitData ? nil : "未同步"
     }
 
     /// 睡眠卡脚注：起止时间 + 分期摘要（深睡/REM/睡眠分，有 Garmin 分期数据时）
@@ -586,6 +602,10 @@ private struct HealthMetricCard: View {
 }
 
 #Preview {
-    ExerciseView(selectedTab: .constant(.home))
-        .modelContainer(for: [Meal.self, FoodItem.self, WeightRecord.self, DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self], inMemory: true)
+    // 显式传入业务日锚点：参数不再有 `.now` 默认值（`.now` 是时刻，不是锚点）
+    ExerciseView(
+        selectedTab: .constant(.home),
+        businessDayAnchor: LogicalDay.businessDay(of: .now)
+    )
+    .modelContainer(for: [Meal.self, FoodItem.self, WeightRecord.self, DailyJournal.self, DailyAdvice.self, DailyHealthSnapshot.self], inMemory: true)
 }

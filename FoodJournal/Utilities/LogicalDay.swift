@@ -49,6 +49,30 @@ enum LogicalDay {
         return (start, end)
     }
 
+    /// 今日列表的查询区间 [锚点日 04:00, 次日 04:00)——全 App 唯一实现。
+    ///
+    /// - Parameter anchor: **业务日锚点**（该业务日日历日 00:00），不是「时刻」。
+    ///   契约与 `ContentView.businessDayAnchor` 一致；视图的 `@Query` 必须只通过本函数取区间，
+    ///   不得再自行做日期算术。
+    /// - 内部只把锚点归一到 00:00，**不会**再调用 `businessDay(of:)`：锚点 hour = 0 会命中
+    ///   「< 04:00 回退一天」，把区间整体前移到前一业务日，新录入的记录就落在区间外（B1）。
+    static func todayQueryRange(
+        anchor: Date, calendar: Calendar = .current
+    ) -> Range<Date> {
+        let range = businessDayRange(forAnchor: anchor, calendar: calendar)
+        return range.start..<range.end
+    }
+
+    /// 自然日半开区间 [锚点日 00:00, 次日 00:00)，供按自然日 key 存取的快照查询使用
+    /// （DailyHealthSnapshot 由 HealthKit/Garmin 按自然日聚合，不能按 04:00 切分）。
+    static func calendarDayRange(
+        forAnchor anchor: Date, calendar: Calendar = .current
+    ) -> Range<Date> {
+        let start = calendar.startOfDay(for: anchor)
+        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start
+        return start..<end
+    }
+
     /// 当前是否处于凌晨窗口（自然日 00:00–04:00，即业务日尚未切换）。
     static func isInLateNightWindow(now: Date, calendar: Calendar = .current) -> Bool {
         calendar.component(.hour, from: now) < boundaryHour

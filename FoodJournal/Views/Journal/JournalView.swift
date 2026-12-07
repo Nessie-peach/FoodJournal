@@ -17,7 +17,14 @@ struct JournalView: View {
     @State private var lastSavedText = ""
     @State private var savedAt: Date?
     @State private var autosaveTask: Task<Void, Never>?
+    /// 编辑器所属业务日锚点（R1）：保存一律写到这个业务日，不因跨 04:00 而漂移到新一天
+    @State private var editorBusinessDayAnchor = LogicalDay.businessDay(of: .now)
+    /// 跨日后仍有未保存修改时的提示（不静默写进新一天）
+    @State private var crossDayNotice: String?
+    /// 小记读写错误文案（保存失败不能假装成功）
+    @State private var journalError: String?
     @FocusState private var editorFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
 
     // MARK: AI 建议
     @State private var cachedAdvice: DailyAdvice?
@@ -47,6 +54,9 @@ struct JournalView: View {
                     if let message = router.catchupMessage {
                         catchupBanner(message)
                     }
+                    if let notice = crossDayNotice {
+                        crossDayBanner(notice)
+                    }
                     editorCard
                     adviceCard
                     historySection
@@ -71,6 +81,22 @@ struct JournalView: View {
             .onChange(of: router.pendingJournalGeneration) { _, pending in
                 guard pending else { return }
                 consumePendingGeneration()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                // 回前台校验业务日（R1）
+                if phase == .active { checkBusinessDayRollover() }
+            }
+            .task {
+                // 定时等到下一个 04:00 后校验一次，长时间停留前台也能感知跨日
+                while !Task.isCancelled {
+                    let seconds = BusinessDayClock.secondsUntilNextBoundary(after: .now)
+                    do {
+                        try await Task.sleep(for: .seconds(seconds))
+                    } catch {
+                        return
+                    }
+                    checkBusinessDayRollover()
+                }
             }
         }
     }
@@ -153,6 +179,12 @@ struct JournalView: View {
                 // 失焦即保存（含取消未触发的延迟任务）
                 if !focused { saveJournal() }
             }
+
+            if let journalError {
+                Text(journalError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -171,31 +203,104 @@ struct JournalView: View {
     }
 
     /// upsert 当日小记（一个业务日一篇）；无内容且无既有记录时跳过。
-    /// 当日 = 当前业务日（凌晨 04:00 前写的小记归属前一业务日）
-    private func saveJournal() {
+    /// 保存归属固定为**编辑器业务日锚点**（R1）：跨 04:00 后不会把昨天的草稿写进新一天。
+    /// - Returns: 是否已成功落库（或本来无需保存）。失败时返回 false 并保留 `journalError`，
+    ///   调用方据此决定能否安全地 `loadToday()`（B3）。
+    @discardableResult
+    private func saveJournal() -> Bool {
         autosaveTask?.cancel()
         let text = journalText
-        guard text != lastSavedText else { return }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lastSavedText.isEmpty { return }
+        guard text != lastSavedText else { return true }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lastSavedText.isEmpty {
+            return true
+        }
         do {
             _ = try JournalRepository(context: modelContext)
-                .save(text: text, forBusinessDay: LogicalDay.businessDay(of: .now))
+                .save(text: text, forBusinessDay: editorBusinessDayAnchor)
             lastSavedText = text
             savedAt = .now
+            journalError = nil
+            return true
         } catch {
-            // 保存失败不打断输入，状态条不更新即提示未保存
+            // 保存失败不打断输入，但必须显式提示（不静默假装已保存）
+            journalError = "小记保存失败：\(error.localizedDescription)"
+            return false
         }
     }
 
     private func loadToday() {
-        if let journal = try? JournalRepository(context: modelContext)
-            .journal(forBusinessDay: LogicalDay.businessDay(of: .now)) {
-            journalText = journal.text
-            lastSavedText = journal.text
-        } else {
+        let anchor = LogicalDay.businessDay(of: .now)
+        editorBusinessDayAnchor = anchor
+        do {
+            let journal = try JournalRepository(context: modelContext)
+                .journal(forBusinessDay: anchor)
+            journalText = journal?.text ?? ""
+            lastSavedText = journalText
+            journalError = nil
+        } catch {
             journalText = ""
             lastSavedText = ""
+            journalError = "小记读取失败：\(error.localizedDescription)"
         }
+    }
+
+    // MARK: - 业务日切换（R1）
+
+    /// 校验当前业务日是否已变化：无未保存修改时直接重载新一天；
+    /// 有未保存修改时保留编辑内容并提示「仍保存到前一天」，由用户显式切换。
+    private func checkBusinessDayRollover() {
+        let current = LogicalDay.businessDay(of: .now)
+        guard current != editorBusinessDayAnchor else { return }
+        if journalText == lastSavedText {
+            crossDayNotice = nil
+            loadToday()
+        } else {
+            crossDayNotice = "已跨日，当前未保存的内容仍会保存到 \(Self.dayText(editorBusinessDayAnchor))"
+        }
+    }
+
+    /// 跨日提示条：可一键保存到旧业务日并切到新一天
+    private func crossDayBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "moon.stars")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+            Spacer()
+            Button("保存并切换到新一天") {
+                saveAndSwitchToNewDay()
+            }
+            .font(.caption)
+        }
+        .padding(12)
+        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 16)
+    }
+
+    /// 跨日「保存并切换到新一天」：保存成功才清提示并重载新一天。
+    /// 失败时草稿与提示原样保留、`journalError` 保留，且**禁止** `loadToday()`——
+    /// 重载会用库内旧文本覆盖 `journalText` 并清空错误条目（B3 丢稿根因）。
+    private func saveAndSwitchToNewDay() {
+        let succeeded = saveJournal()
+        let outcome = JournalCrossDaySave.outcome(
+            journalText: journalText,
+            lastSavedText: lastSavedText,
+            journalError: journalError,
+            crossDayNotice: crossDayNotice,
+            saveSucceeded: succeeded
+        )
+        journalText = outcome.journalText
+        lastSavedText = outcome.lastSavedText
+        journalError = outcome.journalError
+        crossDayNotice = outcome.crossDayNotice
+        if outcome.reloadDay { loadToday() }
+    }
+
+    private static func dayText(_ anchor: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日"
+        formatter.locale = Locale(identifier: "zh_CN")
+        return formatter.string(from: anchor)
     }
 
     // MARK: - AI 建议卡
@@ -484,6 +589,50 @@ struct JournalView: View {
         Task { @MainActor in
             notifStatus = await NotificationService.authorizationStatus()
         }
+    }
+}
+
+// MARK: - 跨日保存状态迁移（可单测）
+
+/// 跨日「保存并切换到新一天」的状态迁移。
+/// 抽成纯函数是因为 SwiftUI View 的 `@State` 无法直接单测，而这里正是 B3 的丢稿点：
+/// 旧实现先 `saveJournal()`（失败只设错误）再无条件 `loadToday()`，用库内旧文本覆盖草稿。
+enum JournalCrossDaySave {
+    struct Outcome: Equatable {
+        var journalText: String
+        var lastSavedText: String
+        var journalError: String?
+        var crossDayNotice: String?
+        var reloadDay: Bool
+    }
+
+    /// - Parameter saveSucceeded: `JournalView.saveJournal()` 的返回值。
+    /// - 成功：清空跨日提示与错误，允许重载新一天。
+    /// - 失败：草稿 / 已保存基线 / 跨日提示全部原样保留，错误保留（缺失则补通用文案），
+    ///   且 `reloadDay == false`。
+    static func outcome(
+        journalText: String,
+        lastSavedText: String,
+        journalError: String?,
+        crossDayNotice: String?,
+        saveSucceeded: Bool
+    ) -> Outcome {
+        guard saveSucceeded else {
+            return Outcome(
+                journalText: journalText,
+                lastSavedText: lastSavedText,
+                journalError: journalError ?? "小记保存失败",
+                crossDayNotice: crossDayNotice,
+                reloadDay: false
+            )
+        }
+        return Outcome(
+            journalText: journalText,
+            lastSavedText: journalText,
+            journalError: nil,
+            crossDayNotice: nil,
+            reloadDay: true
+        )
     }
 }
 

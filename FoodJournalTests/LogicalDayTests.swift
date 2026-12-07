@@ -203,10 +203,10 @@ final class LogicalDayTests: XCTestCase {
 
     // MARK: 统计日粒度区间
 
-    /// 日粒度：区间为业务日 04:00 → 次日 04:00，days 为业务日锚点
+    /// 日粒度：anchor 是业务日锚点（00:00）→ 区间 [锚点日 04:00, 次日 04:00)
     func testStatsDayGranularityUsesBusinessDayRange() {
         let range = StatsAggregation.dateRange(
-            for: .day, anchor: date(2026, 10, 2, hour: 1), calendar: calendar
+            for: .day, anchor: anchor(2026, 10, 1), calendar: calendar
         )
         XCTAssertEqual(range.start, date(2026, 10, 1, hour: 4))
         XCTAssertEqual(range.end, date(2026, 10, 2, hour: 4))
