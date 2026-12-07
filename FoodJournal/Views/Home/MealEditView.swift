@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UIKit
+import OSLog
 
 /// 手动记录/编辑一餐。新增模式：餐段按当前时间推断、时间为当前时间。
 /// 编辑模式：载入已有 Meal，保存时更新。
@@ -26,6 +27,8 @@ struct MealEditView: View {
     @State private var date: Date = .now
     @State private var itemDrafts: [ItemDraft] = []
     @State private var showAISheet = false
+    /// 保存失败的可读提示（nil 表示无错误）。失败时停留在本页，草稿不丢。
+    @State private var saveError: String?
 
     /// 菜品行草稿：文本输入便于实时编辑，保存时解析
     struct ItemDraft: Identifiable, Hashable {
@@ -212,6 +215,26 @@ struct MealEditView: View {
         }
         .navigationTitle(editingMeal == nil ? "记一餐" : "编辑一餐")
         .navigationBarTitleDisplayMode(.inline)
+        // 保存失败错误条：页面内提示（与 JournalView 的行内错误同一形态），
+        // 用 safeAreaInset 常驻底部，避免长表单滚到顶才看得到。
+        .safeAreaInset(edge: .bottom) {
+            if let message = saveError {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .background(.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("meal.edit.save.error")
+            }
+        }
         .sheet(isPresented: $showAISheet) {
             MealAISheet(
                 currentName: name,
@@ -286,30 +309,117 @@ struct MealEditView: View {
             )
         }
 
+        let displayName = trimmedName.isEmpty ? "未命名一餐" : trimmedName
+
+        // 落库失败必须可见：不 dismiss、保留草稿、给出可读错误并写日志（B-extra）。
+        // 失败后回滚未保存的上下文变更，避免用户重试时留下半插入的 Meal / outbox 行。
         if let meal = editingMeal {
-            meal.name = trimmedName
-            meal.mealType = mealType.rawValue
-            meal.date = date
-            if let data = photoData { meal.photoData = data }
-            meal.additionalPhotos = additionalPhotos
-            // 简单起见：全量替换菜品
-            for old in meal.items { modelContext.delete(old) }
-            for item in validItems { item.meal = meal }
-            meal.items = validItems
-            try? repository.update(meal)
+            let outcome = MealEditSave.persist(
+                operation: .update,
+                mealName: displayName,
+                context: modelContext
+            ) {
+                meal.name = trimmedName
+                meal.mealType = mealType.rawValue
+                meal.date = date
+                if let data = photoData { meal.photoData = data }
+                meal.additionalPhotos = additionalPhotos
+                // 简单起见：全量替换菜品
+                for old in meal.items { modelContext.delete(old) }
+                for item in validItems { item.meal = meal }
+                meal.items = validItems
+                try repository.update(meal)
+            }
+            apply(outcome)
         } else {
             let meal = Meal(
                 date: date,
                 mealType: mealType,
-                name: trimmedName.isEmpty ? "未命名一餐" : trimmedName,
+                name: displayName,
                 photoData: photoData,
                 additionalPhotos: additionalPhotos,
                 items: validItems
             )
-            try? repository.insert(meal)
+            let outcome = MealEditSave.persist(
+                operation: .insert,
+                mealName: displayName,
+                context: modelContext
+            ) {
+                try repository.insert(meal)
+            }
+            apply(outcome)
         }
+    }
 
-        dismiss()
+    /// 保存结果 → 界面状态：成功收起页面，失败只更新错误条（页面与草稿都保留）
+    private func apply(_ outcome: MealEditSave.Outcome) {
+        saveError = outcome.errorMessage
+        if outcome.shouldDismiss {
+            dismiss()
+        }
+    }
+}
+
+// MARK: - 保存结果（可单测）
+
+/// `MealEditView.save()` 的落库与结果映射。
+///
+/// 抽成纯函数的原因：旧实现是 `try? repository.insert(meal); dismiss()`——任何写入失败
+/// （outbox 入队或 `context.save()` 抛错）都被吞掉，用户看到「正常返回 + 数据凭空消失」，
+/// 且无日志。View 的 `@State` 无法直接单测，因此把「失败是否允许 dismiss」抽到这里验证。
+///
+/// 调用约定：`action` 内部完成对象准备与 `repository.insert/update`，
+/// 抛错即视为保存失败；失败时本函数回滚 `context` 的未保存变更并返回可读错误。
+enum MealEditSave {
+    enum Operation: String {
+        case insert = "新增"
+        case update = "编辑"
+    }
+
+    struct Outcome: Equatable {
+        /// 是否允许关闭编辑页
+        var shouldDismiss: Bool
+        /// 非 nil 时展示在页面错误条上
+        var errorMessage: String?
+
+        static let saved = Outcome(shouldDismiss: true, errorMessage: nil)
+    }
+
+    /// 日志字段：操作类型、餐名（个人数据，记 private）、错误描述（public，便于排查）
+    private static let logger = Logger(subsystem: "com.pigeon.foodjournal", category: "MealEditSave")
+
+    /// 只做结果映射，便于单独测试文案与 dismiss 策略。
+    static func outcome(operation: Operation, mealName: String, error: Error?) -> Outcome {
+        guard let error else { return .saved }
+        let name = mealName.trimmingCharacters(in: .whitespaces)
+        let shownName = name.isEmpty ? "未命名一餐" : name
+        let detail = error.localizedDescription
+        let reason = detail.isEmpty ? "未知错误" : detail
+        return Outcome(
+            shouldDismiss: false,
+            errorMessage: "\(operation.rawValue)「\(shownName)」保存失败：\(reason)\n草稿已保留，请重试。"
+        )
+    }
+
+    /// 执行落库：成功返回 `.saved`；失败回滚上下文、写日志、返回错误（绝不静默）。
+    /// - Parameter context: 失败时用于 `rollback()`，丢弃未保存的插入/修改；传 nil 则跳过回滚。
+    @MainActor
+    static func persist(
+        operation: Operation,
+        mealName: String,
+        context: ModelContext? = nil,
+        action: () throws -> Void
+    ) -> Outcome {
+        do {
+            try action()
+            return outcome(operation: operation, mealName: mealName, error: nil)
+        } catch {
+            context?.rollback()
+            logger.error(
+                "meal-save-failed op=\(operation.rawValue, privacy: .public) name=\(mealName, privacy: .private) error=\(String(describing: error), privacy: .public)"
+            )
+            return outcome(operation: operation, mealName: mealName, error: error)
+        }
     }
 }
 
