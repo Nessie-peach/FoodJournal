@@ -1,6 +1,6 @@
 # 今天吃什么 · FoodJournal
 
-iOS 饮食与运动记录 App。**全部数据存在本机**，无服务器、无账号体系；拍照识图、每日小记与 AI 建议、健康/运动数据同步、统计与导出导入都在设备上完成。
+iOS 饮食与运动记录 App。**数据默认全部存在本机**：拍照识图、每日小记与 AI 建议、健康/运动数据同步、统计与导出导入都在设备上完成。云同步是**可选的自建能力**——`server/` 提供一个 Cloudflare Worker（D1 + R2）实现，默认关闭，需要自己部署并在设置页填写地址与设备凭据；不接入任何第三方账号体系。
 
 技术栈：SwiftUI + SwiftData ｜ iOS 26+ ｜ Swift 6 ｜ XcodeGen 生成工程
 
@@ -37,6 +37,7 @@ iOS 饮食与运动记录 App。**全部数据存在本机**，无服务器、�
 | 工程生成 | **XcodeGen**（`project.yml` 是唯一真身，`FoodJournal.xcodeproj` 是生成物且不入库） |
 | LLM | OpenAI 兼容抽象层（`LLMProvider`）：预设 DeepSeek 官方 / 火山引擎 / 腾讯云 / 阿里云 + 自定义端点，识图与建议可分别配置 |
 | 密钥存放 | macOS/iOS **Keychain**（不进代码、不进配置文件） |
+| 云同步（可选） | 自建 Cloudflare Worker + D1 + R2（`server/` 源码入库）；默认关闭，不接第三方账号 |
 | 健康数据 | HealthKit（只读）＋ 佳明直连（OAuth1 自实现签名） |
 | 通知 | 本地通知（`UNUserNotificationCenter`），23:30 触发建议生成提醒 |
 | 分发 | 免费 Apple ID 侧载（无 App Store 包） |
@@ -67,6 +68,7 @@ FoodJournal/
 │   ├── Utilities/
 │   └── Info.plist / FoodJournal.entitlements
 ├── FoodJournalTests/           # 单元测试
+├── server/                     # 可选云同步后端（Cloudflare Worker + D1 + R2）
 ├── docs/                       # 设计与验证文档（见下）
 └── tools/ios-devmode.sh        # 真机开发者模式/设备状态自检脚本
 ```
