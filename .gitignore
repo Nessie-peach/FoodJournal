@@ -20,3 +20,18 @@ DerivedData/
 
 # 评测样本原图（含 EXIF，不入公开仓库；本地保留）
 docs/test-images/
+
+# Cloud API（server/）：依赖、本地 D1/R2 状态、本地密钥
+server/node_modules/
+server/.wrangler/
+server/.wrangler-home/
+server/.dev.vars
+server/.env
+
+# Cloudflare CLI 本地缓存（含账号 ID 与邮箱，禁止入库）
+.cloudflare/
+
+# 根目录本地密钥兜底
+.env
+.env.*
+!.env.example
