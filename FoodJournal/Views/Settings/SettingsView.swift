@@ -19,6 +19,8 @@ struct SettingsView: View {
                     modelContext: modelContext
                 )
 
+                CloudAPISection()
+
                 Section("LLM 模型设置") {
                     Text("识图功能需选择支持视觉（图片输入）的模型；API Key 与所有配置仅存储在本机，不会上传到任何服务器。")
                         .font(.footnote)

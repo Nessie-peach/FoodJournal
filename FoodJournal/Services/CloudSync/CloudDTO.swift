@@ -1,0 +1,731 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Schema 常量
+
+/// 云端数据契约的版本与口径常量。
+/// `schemaVersion` 只做加法升级：新增可选字段不升版本，删改字段才升版本；
+/// 破坏性变更走 `/v2`，不复用本常量。
+enum CloudSchema {
+    /// 当前 DTO 契约版本
+    static let version = 1
+    /// 业务日分界小时，复用 App 唯一口径（04:00）
+    static let boundaryHour = LogicalDay.boundaryHour
+    /// DTO 里的时区标识（生成 envelope 时使用）
+    static var currentTimeZoneIdentifier: String { TimeZone.current.identifier }
+}
+
+// MARK: - 统一 JSON 编解码
+
+/// 云端契约唯一的 JSON 编解码配置：
+/// - 日期统一 ISO8601（`Z` 表示 UTC，等价于 +00:00 偏移），避免调用方各自设置
+/// - 未知字段忽略（Codable 默认行为），便于服务端先行加字段
+enum CloudJSON {
+    static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
+    static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    static func encode<T: Encodable>(_ value: T) throws -> Data {
+        try makeEncoder().encode(value)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try makeDecoder().decode(type, from: data)
+    }
+}
+
+// MARK: - 日期格式
+
+/// DTO 日期字符串：`businessDay` / `date` 均为设备本地时区的 `yyyy-MM-dd`。
+/// 业务日走 `LogicalDay.businessDay(of:)`（04:00 分界）；健康快照走自然日（`Calendar.startOfDay`）。
+enum CloudDateFormat {
+    static func dayString(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    /// 某时刻所属**业务日**的 `yyyy-MM-dd`（04:00 前归前一业务日）
+    static func businessDayString(_ date: Date, calendar: Calendar = .current) -> String {
+        dayString(LogicalDay.businessDay(of: date, calendar: calendar), calendar: calendar)
+    }
+
+    /// 某时刻的**自然日**的 `yyyy-MM-dd`（健康快照口径）
+    static func calendarDayString(_ date: Date, calendar: Calendar = .current) -> String {
+        dayString(calendar.startOfDay(for: date), calendar: calendar)
+    }
+}
+
+// MARK: - 照片摘要与体积策略
+
+/// 照片摘要（SHA-256 十六进制小写）：用于后续 R2 去重 / 变更检测
+enum CloudDigest {
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// 照片上传体积策略（R18）：超过上限的照片跳过并在状态里记录错误，不静默上传。
+enum CloudPhotoPolicy {
+    /// 单张照片上传上限 5MB
+    static let maxBytes = 5 * 1024 * 1024
+    /// 统一按 JPEG 上传（本地压缩见 `ImageCompression`：1024px / 0.6）
+    static let contentType = "image/jpeg"
+
+    enum Validation: Equatable {
+        case ok
+        case empty
+        case tooLarge(bytes: Int)
+
+        var isOK: Bool { self == .ok }
+
+        /// 给用户/状态条看的中文原因（不含照片内容）
+        var errorMessage: String? {
+            switch self {
+            case .ok: return nil
+            case .empty: return "空照片，已跳过"
+            case .tooLarge(let bytes): return "照片 \(bytes) 字节超过 \(CloudPhotoPolicy.maxBytes) 字节上限，已跳过"
+            }
+        }
+    }
+
+    static func validate(_ data: Data) -> Validation {
+        if data.isEmpty { return .empty }
+        if data.count > maxBytes { return .tooLarge(bytes: data.count) }
+        return .ok
+    }
+}
+
+// MARK: - Envelope
+
+/// 所有响应/请求的外层信封：携带 schema 版本、生成时间与设备时区口径。
+struct CloudEnvelope<Payload: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    var schemaVersion: Int
+    var generatedAt: Date
+    var timeZone: String
+    var businessDayBoundaryHour: Int
+    var data: Payload
+
+    init(
+        data: Payload,
+        generatedAt: Date = .now,
+        timeZone: String = CloudSchema.currentTimeZoneIdentifier,
+        schemaVersion: Int = CloudSchema.version,
+        businessDayBoundaryHour: Int = CloudSchema.boundaryHour
+    ) {
+        self.schemaVersion = schemaVersion
+        self.generatedAt = generatedAt
+        self.timeZone = timeZone
+        self.businessDayBoundaryHour = businessDayBoundaryHour
+        self.data = data
+    }
+}
+
+// MARK: - 餐食
+
+/// 菜品条目（不含所属餐次：餐食层级已表达归属）
+struct FoodItemDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var name: String
+    var calories: Double
+    var protein: Double
+    var carbs: Double
+    var fat: Double
+    /// `"official"` / `"estimate"` / nil（手动记录或旧数据）
+    var source: String?
+}
+
+/// 照片元数据（不内联二进制；二进制走 `PUT /v1/meals/{id}/photos/{index}`）
+struct PhotoDTO: Codable, Equatable, Sendable {
+    /// 首图 index = 0
+    var index: Int
+    var contentType: String
+    var sizeBytes: Int
+    /// SHA-256 十六进制；本地未计算时为空字符串
+    var sha256: String
+}
+
+/// 一餐：`occurredAt` 保留真实时刻，`businessDay` 表达 04:00 分界归属
+struct MealDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var occurredAt: Date
+    var businessDay: String
+    var mealType: String
+    var name: String
+    var items: [FoodItemDTO]
+    var photos: [PhotoDTO]
+    var clientUpdatedAt: Date
+}
+
+// MARK: - 体重 / 小记 / 建议
+
+struct WeightDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var occurredAt: Date
+    var weightKg: Double
+    var clientUpdatedAt: Date
+}
+
+/// 小记：`date` 为业务日锚点时刻，`businessDay` 为同一归属的字符串表达
+struct JournalDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var businessDay: String
+    var date: Date
+    var text: String
+    var clientUpdatedAt: Date
+}
+
+/// AI 建议：`channel` 必填（旧本地数据默认 `journal`）
+struct AdviceDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var businessDay: String
+    var date: Date
+    var content: String
+    var generatedAt: Date
+    var modelTag: String
+    var channel: String
+    var clientUpdatedAt: Date
+}
+
+// MARK: - 健康快照
+
+/// HealthKit 指标。缺失一律 `nil`，不用 0 冒充缺失。
+struct HealthKitMetricsDTO: Codable, Equatable, Sendable {
+    var activeKcal: Double?
+    var restingKcal: Double?
+    var sleepMinutes: Double?
+    var sleepStart: Date?
+    var sleepEnd: Date?
+    var avgHR: Double?
+    /// Apple `heartRateVariabilitySDNN`
+    var hrvMS: Double?
+    /// 只描述 `hrvMS` 的口径（`"apple-sdnn"`）
+    var hrvSource: String?
+}
+
+/// 佳明指标：与 HealthKit 分对象，避免 SDNN / RMSSD 混口径。
+struct GarminMetricsDTO: Codable, Equatable, Sendable {
+    var hrvLastNightAvg: Double?
+    var hrvWeeklyAvg: Double?
+    var hrvBaselineLow: Double?
+    var hrvBaselineHigh: Double?
+    /// 佳明 HRV 固定为 RMSSD
+    var hrvMetric: String
+    var bodyBatteryCurrent: Int?
+    var stressAvg: Int?
+    var deepSleepMin: Double?
+    var remSleepMin: Double?
+    var sleepScore: Int?
+    // R34：补齐此前未持久化的字段（来自 garminExtraJSON）
+    var steps: Int?
+    var activeKcal: Double?
+    var restingKcal: Double?
+    var sleepTotalMin: Double?
+    var lightSleepMin: Double?
+    var avgSleepStress: Double?
+    var stressMax: Double?
+    var bodyBatteryCharged: Int?
+    var bodyBatteryDrained: Int?
+    var hrvStatus: String?
+    var restingHeartRate: Int?
+
+    init(
+        hrvLastNightAvg: Double? = nil,
+        hrvWeeklyAvg: Double? = nil,
+        hrvBaselineLow: Double? = nil,
+        hrvBaselineHigh: Double? = nil,
+        hrvMetric: String = "RMSSD",
+        bodyBatteryCurrent: Int? = nil,
+        stressAvg: Int? = nil,
+        deepSleepMin: Double? = nil,
+        remSleepMin: Double? = nil,
+        sleepScore: Int? = nil,
+        steps: Int? = nil,
+        activeKcal: Double? = nil,
+        restingKcal: Double? = nil,
+        sleepTotalMin: Double? = nil,
+        lightSleepMin: Double? = nil,
+        avgSleepStress: Double? = nil,
+        stressMax: Double? = nil,
+        bodyBatteryCharged: Int? = nil,
+        bodyBatteryDrained: Int? = nil,
+        hrvStatus: String? = nil,
+        restingHeartRate: Int? = nil
+    ) {
+        self.hrvLastNightAvg = hrvLastNightAvg
+        self.hrvWeeklyAvg = hrvWeeklyAvg
+        self.hrvBaselineLow = hrvBaselineLow
+        self.hrvBaselineHigh = hrvBaselineHigh
+        self.hrvMetric = hrvMetric
+        self.bodyBatteryCurrent = bodyBatteryCurrent
+        self.stressAvg = stressAvg
+        self.deepSleepMin = deepSleepMin
+        self.remSleepMin = remSleepMin
+        self.sleepScore = sleepScore
+        self.steps = steps
+        self.activeKcal = activeKcal
+        self.restingKcal = restingKcal
+        self.sleepTotalMin = sleepTotalMin
+        self.lightSleepMin = lightSleepMin
+        self.avgSleepStress = avgSleepStress
+        self.stressMax = stressMax
+        self.bodyBatteryCharged = bodyBatteryCharged
+        self.bodyBatteryDrained = bodyBatteryDrained
+        self.hrvStatus = hrvStatus
+        self.restingHeartRate = restingHeartRate
+    }
+}
+
+/// 单条运动记录（从 `DailyHealthSnapshot.workoutsJSON` 解析）
+struct WorkoutDTO: Codable, Equatable, Sendable {
+    /// 稳定标识：沿用 `WorkoutRecord.uuid`
+    var id: String
+    var uuid: String
+    var activityType: String
+    var durationMinutes: Double
+    var energyKcal: Double?
+    var startAt: Date
+}
+
+/// 每日健康快照：`date` 为**自然日** 00:00，不是业务日
+struct HealthSnapshotDTO: Codable, Equatable, Sendable {
+    var id: UUID
+    var date: Date
+    var healthKit: HealthKitMetricsDTO?
+    var garmin: GarminMetricsDTO?
+    var workouts: [WorkoutDTO]
+    var syncedAt: Date
+    var clientUpdatedAt: Date
+}
+
+// MARK: - Push 协议
+
+/// 删除墓碑：本地已物理删除，云端据此软删除
+struct SyncDeletion: Codable, Equatable, Sendable {
+    var entityType: String
+    var id: String
+    var clientUpdatedAt: Date
+}
+
+/// 一批变更（各表上限由服务端批次限制约束：≤100 条 / ≤5MB）
+struct SyncChanges: Codable, Equatable, Sendable {
+    var meals: [MealDTO]
+    var weights: [WeightDTO]
+    var journals: [JournalDTO]
+    var advices: [AdviceDTO]
+    var healthSnapshots: [HealthSnapshotDTO]
+    var workouts: [WorkoutDTO]
+    var deletions: [SyncDeletion]
+
+    init(
+        meals: [MealDTO] = [],
+        weights: [WeightDTO] = [],
+        journals: [JournalDTO] = [],
+        advices: [AdviceDTO] = [],
+        healthSnapshots: [HealthSnapshotDTO] = [],
+        workouts: [WorkoutDTO] = [],
+        deletions: [SyncDeletion] = []
+    ) {
+        self.meals = meals
+        self.weights = weights
+        self.journals = journals
+        self.advices = advices
+        self.healthSnapshots = healthSnapshots
+        self.workouts = workouts
+        self.deletions = deletions
+    }
+
+    var isEmpty: Bool {
+        meals.isEmpty && weights.isEmpty && journals.isEmpty && advices.isEmpty
+            && healthSnapshots.isEmpty && workouts.isEmpty && deletions.isEmpty
+    }
+
+    /// 变更总条数（用于状态条/日志，不含正文）
+    var totalCount: Int {
+        meals.count + weights.count + journals.count + advices.count
+            + healthSnapshots.count + workouts.count + deletions.count
+    }
+}
+
+struct SyncPushRequest: Codable, Equatable, Sendable {
+    var batchId: UUID
+    var sentAt: Date
+    var schemaVersion: Int
+    var changes: SyncChanges
+
+    init(
+        batchId: UUID = UUID(),
+        sentAt: Date = .now,
+        schemaVersion: Int = CloudSchema.version,
+        changes: SyncChanges
+    ) {
+        self.batchId = batchId
+        self.sentAt = sentAt
+        self.schemaVersion = schemaVersion
+        self.changes = changes
+    }
+}
+
+/// 各表接收计数（键与 `SyncChanges` 字段一一对应）
+struct SyncAcceptedCounts: Codable, Equatable, Sendable {
+    var meals: Int
+    var weights: Int
+    var journals: Int
+    var advices: Int
+    var healthSnapshots: Int
+    var workouts: Int
+    var deletions: Int
+
+    init(
+        meals: Int = 0,
+        weights: Int = 0,
+        journals: Int = 0,
+        advices: Int = 0,
+        healthSnapshots: Int = 0,
+        workouts: Int = 0,
+        deletions: Int = 0
+    ) {
+        self.meals = meals
+        self.weights = weights
+        self.journals = journals
+        self.advices = advices
+        self.healthSnapshots = healthSnapshots
+        self.workouts = workouts
+        self.deletions = deletions
+    }
+
+    var total: Int {
+        meals + weights + journals + advices + healthSnapshots + workouts + deletions
+    }
+}
+
+struct SyncPushResponse: Codable, Equatable, Sendable {
+    var batchId: UUID
+    var accepted: SyncAcceptedCounts
+    var skipped: Int
+    var conflicts: Int
+    var serverTime: Date
+
+    init(
+        batchId: UUID,
+        accepted: SyncAcceptedCounts = SyncAcceptedCounts(),
+        skipped: Int = 0,
+        conflicts: Int = 0,
+        serverTime: Date = .now
+    ) {
+        self.batchId = batchId
+        self.accepted = accepted
+        self.skipped = skipped
+        self.conflicts = conflicts
+        self.serverTime = serverTime
+    }
+}
+
+// MARK: - 设备注册与健康检查
+
+struct DeviceRegistration: Codable, Equatable, Sendable {
+    var deviceId: String
+    var accountId: String
+    /// 只在注册响应里出现一次；客户端存 Keychain，不落 UserDefaults、不打日志
+    var apiKey: String
+    /// 展示用前缀（如 `fjdev_ab12…`）
+    var apiKeyPrefix: String
+}
+
+struct CloudHealth: Codable, Equatable, Sendable {
+    var status: String
+    var schemaVersion: Int
+    var serverTime: Date
+    var minAppVersion: String?
+
+    init(status: String, schemaVersion: Int, serverTime: Date, minAppVersion: String? = nil) {
+        self.status = status
+        self.schemaVersion = schemaVersion
+        self.serverTime = serverTime
+        self.minAppVersion = minAppVersion
+    }
+}
+
+// MARK: - 错误
+
+/// 服务端错误体（`{ code, message, requestId }`）
+struct CloudErrorBody: Codable, Equatable, Sendable {
+    var code: String?
+    var message: String?
+    var requestId: String?
+}
+
+enum CloudAPIErrorCode: String, Codable, Equatable, Sendable {
+    case unauthorized
+    case forbidden
+    case notFound
+    case conflict
+    case payloadTooLarge
+    case rateLimited
+    case server
+    case timeout
+    case network
+    case decoding
+    case invalidURL
+    case notConfigured
+    case unknown
+
+    var displayName: String {
+        switch self {
+        case .unauthorized: return "未授权"
+        case .forbidden: return "无权限"
+        case .notFound: return "未找到"
+        case .conflict: return "冲突"
+        case .payloadTooLarge: return "请求过大"
+        case .rateLimited: return "请求过于频繁"
+        case .server: return "服务端错误"
+        case .timeout: return "请求超时"
+        case .network: return "网络不可用"
+        case .decoding: return "响应解析失败"
+        case .invalidURL: return "端点地址无效"
+        case .notConfigured: return "云同步未配置"
+        case .unknown: return "未知错误"
+        }
+    }
+}
+
+/// 云 API 错误：只含 code / message / statusCode / requestId，
+/// **绝不携带** token、请求头、请求体或响应正文，避免敏感信息进日志。
+struct CloudAPIError: Error, Equatable, Sendable, LocalizedError {
+    var code: CloudAPIErrorCode
+    var message: String
+    var requestId: String?
+    var statusCode: Int?
+
+    init(
+        code: CloudAPIErrorCode,
+        message: String,
+        requestId: String? = nil,
+        statusCode: Int? = nil
+    ) {
+        self.code = code
+        self.message = message
+        self.requestId = requestId
+        self.statusCode = statusCode
+    }
+
+    var errorDescription: String? {
+        if let statusCode {
+            return "\(code.displayName)（HTTP \(statusCode)）：\(message)"
+        }
+        return "\(code.displayName)：\(message)"
+    }
+
+    /// 状态码 → 错误码（客户端不重试，重试由 Coordinator 负责）
+    static func code(forStatusCode status: Int) -> CloudAPIErrorCode {
+        switch status {
+        case 400: return .unknown
+        case 401: return .unauthorized
+        case 403: return .forbidden
+        case 404: return .notFound
+        case 409: return .conflict
+        case 413: return .payloadTooLarge
+        case 429: return .rateLimited
+        case 500...599: return .server
+        default: return .unknown
+        }
+    }
+
+    static func http(
+        status: Int, body: Data?, requestId: String? = nil
+    ) -> CloudAPIError {
+        var decoded: CloudErrorBody?
+        if let body {
+            do {
+                decoded = try CloudJSON.decode(CloudErrorBody.self, from: body)
+            } catch {
+                // 错误体不是标准格式：只回退到状态码文案，不记录正文（可能含敏感信息）
+                decoded = nil
+            }
+        }
+        let code = code(forStatusCode: status)
+        let message = decoded?.message?.isEmpty == false
+            ? (decoded?.message ?? code.displayName)
+            : code.displayName
+        return CloudAPIError(
+            code: code,
+            message: message,
+            requestId: decoded?.requestId ?? requestId,
+            statusCode: status
+        )
+    }
+}
+
+// MARK: - 模型 → DTO 映射
+
+extension FoodItemDTO {
+    init(item: FoodItem) {
+        self.init(
+            id: item.id,
+            name: item.name,
+            calories: item.calories,
+            protein: item.protein,
+            carbs: item.carbs,
+            fat: item.fat,
+            source: item.source
+        )
+    }
+}
+
+extension PhotoDTO {
+    init(index: Int, data: Data) {
+        self.init(
+            index: index,
+            contentType: CloudPhotoPolicy.contentType,
+            sizeBytes: data.count,
+            sha256: CloudDigest.sha256Hex(data)
+        )
+    }
+}
+
+extension MealDTO {
+    /// 模型 → DTO：菜品顺序沿用 `meal.items`，照片首图 index 0（`allPhotos` 已保证）
+    init(meal: Meal, clientUpdatedAt: Date, calendar: Calendar = .current) {
+        self.init(
+            id: meal.id,
+            occurredAt: meal.date,
+            businessDay: CloudDateFormat.businessDayString(meal.date, calendar: calendar),
+            mealType: meal.mealType,
+            name: meal.name,
+            items: meal.items.map { FoodItemDTO(item: $0) },
+            photos: meal.allPhotos.enumerated().map { index, data in
+                PhotoDTO(index: index, data: data)
+            },
+            clientUpdatedAt: clientUpdatedAt
+        )
+    }
+}
+
+extension WeightDTO {
+    init(record: WeightRecord, clientUpdatedAt: Date) {
+        self.init(
+            id: record.id,
+            occurredAt: record.date,
+            weightKg: record.weightKg,
+            clientUpdatedAt: clientUpdatedAt
+        )
+    }
+}
+
+extension JournalDTO {
+    init(journal: DailyJournal, clientUpdatedAt: Date, calendar: Calendar = .current) {
+        self.init(
+            id: journal.id,
+            businessDay: CloudDateFormat.businessDayString(journal.date, calendar: calendar),
+            date: journal.date,
+            text: journal.text,
+            clientUpdatedAt: clientUpdatedAt
+        )
+    }
+}
+
+extension AdviceDTO {
+    init(advice: DailyAdvice, clientUpdatedAt: Date, calendar: Calendar = .current) {
+        self.init(
+            id: advice.id,
+            businessDay: CloudDateFormat.businessDayString(advice.date, calendar: calendar),
+            date: advice.date,
+            content: advice.content,
+            generatedAt: advice.generatedAt,
+            modelTag: advice.modelTag,
+            channel: advice.channel,
+            clientUpdatedAt: clientUpdatedAt
+        )
+    }
+}
+
+extension WorkoutDTO {
+    init(workout: WorkoutRecord) {
+        self.init(
+            id: workout.uuid,
+            uuid: workout.uuid,
+            activityType: workout.activityType,
+            durationMinutes: workout.durationMinutes,
+            energyKcal: workout.energyKcal,
+            startAt: workout.startDate
+        )
+    }
+}
+
+extension HealthKitMetricsDTO {
+    /// 无 HealthKit 数据时返回 nil（Garmin-only 快照不该出现一个全 0 的 healthKit 对象）。
+    /// 模型里 0 等价于「无数据」，故 DTO 一律输出 nil；真实 0 值无法与缺失区分，属于已知限制。
+    init?(snapshot: DailyHealthSnapshot) {
+        guard snapshot.hasHealthKitData else { return nil }
+        self.init(
+            activeKcal: snapshot.activeKcal != 0 ? snapshot.activeKcal : nil,
+            restingKcal: snapshot.restingKcal != 0 ? snapshot.restingKcal : nil,
+            sleepMinutes: snapshot.sleepMinutes > 0 ? snapshot.sleepMinutes : nil,
+            sleepStart: snapshot.sleepStart,
+            sleepEnd: snapshot.sleepEnd,
+            avgHR: snapshot.avgHR > 0 ? snapshot.avgHR : nil,
+            hrvMS: snapshot.hrvMS,
+            hrvSource: snapshot.hrvMS != nil ? snapshot.hrvSource : nil
+        )
+    }
+}
+
+extension GarminMetricsDTO {
+    /// Garmin 字段全空时返回 nil；HRV 口径固定 RMSSD（与 HealthKit SDNN 分对象表达）
+    init?(snapshot: DailyHealthSnapshot) {
+        guard snapshot.hasGarminData else { return nil }
+        let extra = snapshot.garminExtra
+        self.init(
+            hrvLastNightAvg: snapshot.hrvLastNightAvg,
+            hrvWeeklyAvg: snapshot.hrvWeeklyAvg,
+            hrvBaselineLow: snapshot.hrvBaselineLow,
+            hrvBaselineHigh: snapshot.hrvBaselineHigh,
+            hrvMetric: "RMSSD",
+            bodyBatteryCurrent: snapshot.bodyBatteryCurrent,
+            stressAvg: snapshot.stressAvg,
+            deepSleepMin: snapshot.deepSleepMin,
+            remSleepMin: snapshot.remSleepMin,
+            sleepScore: snapshot.sleepScore,
+            steps: extra?.steps,
+            activeKcal: extra?.activeKcal,
+            restingKcal: extra?.restingKcal,
+            sleepTotalMin: extra?.sleepTotalMin,
+            lightSleepMin: extra?.lightSleepMin,
+            avgSleepStress: extra?.avgSleepStress,
+            stressMax: extra?.stressMax,
+            bodyBatteryCharged: extra?.bodyBatteryCharged,
+            bodyBatteryDrained: extra?.bodyBatteryDrained,
+            hrvStatus: extra?.hrvStatus,
+            restingHeartRate: extra?.restingHeartRate
+        )
+    }
+}
+
+extension HealthSnapshotDTO {
+    /// 模型 → DTO：`date` 归一化到自然日 00:00；运动记录从 `workoutsJSON` 解析
+    init(snapshot: DailyHealthSnapshot, clientUpdatedAt: Date, calendar: Calendar = .current) {
+        self.init(
+            id: snapshot.id,
+            date: calendar.startOfDay(for: snapshot.date),
+            healthKit: HealthKitMetricsDTO(snapshot: snapshot),
+            garmin: GarminMetricsDTO(snapshot: snapshot),
+            workouts: HealthKitService.decodeWorkouts(snapshot.workoutsJSON).map {
+                WorkoutDTO(workout: $0)
+            },
+            syncedAt: snapshot.syncedAt,
+            clientUpdatedAt: clientUpdatedAt
+        )
+    }
+}
