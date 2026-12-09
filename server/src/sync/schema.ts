@@ -6,6 +6,7 @@
  * - 图片只校验摘要形状，二进制与 `photos` 表由 Sprint 2B2 处理。
  */
 import { z } from 'zod';
+import { isBusinessDay } from '../read/query';
 
 /** 当前支持的契约版本。 */
 export const SYNC_SCHEMA_VERSION = 1;
@@ -34,7 +35,11 @@ const isoDateTime = z
   .max(64)
   .refine(isIsoDateTime, { message: 'must be an ISO8601 datetime with timezone' });
 
-const businessDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'must be YYYY-MM-DD');
+/** `YYYY-MM-DD`，且必须是真实存在的日历日；与读取侧 `isBusinessDay` 共用同一实现。 */
+const businessDay = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'must be YYYY-MM-DD')
+  .refine(isBusinessDay, { message: 'must be a real calendar date' });
 
 const entityId = z.string().min(1).max(128);
 const shortLabel = z.string().min(1).max(100);

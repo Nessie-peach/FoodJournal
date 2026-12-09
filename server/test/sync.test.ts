@@ -1039,6 +1039,148 @@ describe('批次限制与校验', () => {
   });
 });
 
+describe('businessDay 日历校验（写入侧）', () => {
+  async function listedMeals(apiKey: string): Promise<{ id: string; businessDay: string }[]> {
+    const response = await SELF.fetch(`${BASE_URL}/v1/meals`, { headers: authHeaders(apiKey) });
+    expect(response.status).toBe(200);
+    return (await readJson<{ data: { id: string; businessDay: string }[] }>(response)).data;
+  }
+
+  function mealWithDay(id: string, businessDay: string): Record<string, unknown> {
+    return { ...mealBody(id), businessDay };
+  }
+
+  it('不存在的日历日 2026-02-30 → 422，且不入库', async () => {
+    const device = await registerDevice();
+    const mealId = crypto.randomUUID();
+    const response = await push(
+      device.apiKey,
+      request({ changes: { meals: [mealWithDay(mealId, '2026-02-30')] } }),
+    );
+
+    expect(response.status).toBe(422);
+    const raw = await response.text();
+    expect((JSON.parse(raw) as ApiErrorBody).code).toBe('validation_failed');
+    expect(raw).toContain('changes.meals.0.businessDay');
+    // 错误只含字段路径，不回显用户输入值。
+    expect(raw).not.toContain('2026-02-30');
+
+    expect(await countRows('meals')).toBe(0);
+    expect(await countRows('food_items')).toBe(0);
+    expect(await countRows('sync_batches')).toBe(0);
+    expect(await listedMeals(device.apiKey)).toEqual([]);
+  });
+
+  it('月份/日期越界 2026-13-45、2026-00-00 → 422', async () => {
+    const device = await registerDevice();
+    for (const value of ['2026-13-45', '2026-00-00']) {
+      const response = await push(
+        device.apiKey,
+        request({ changes: { meals: [mealWithDay(crypto.randomUUID(), value)] } }),
+      );
+      expect(response.status, value).toBe(422);
+      const body = await readJson<ApiErrorBody>(response);
+      expect(body.code, value).toBe('validation_failed');
+      expect(body.message, value).toContain('changes.meals.0.businessDay');
+      expect(body.message, value).not.toContain(value);
+    }
+    expect(await countRows('meals')).toBe(0);
+    expect(await countRows('sync_batches')).toBe(0);
+  });
+
+  it('闰年边界：2024-02-29 / 2000-02-29 合法，2023-02-29 / 1900-02-29 非法', async () => {
+    const device = await registerDevice();
+
+    for (const value of ['2024-02-29', '2000-02-29']) {
+      const body = await pushOk(
+        device.apiKey,
+        request({ changes: { meals: [mealWithDay(crypto.randomUUID(), value)] } }),
+      );
+      expect(body.accepted.meals, value).toBe(1);
+    }
+    const acceptedDays = (await listedMeals(device.apiKey)).map((meal) => meal.businessDay).sort();
+    expect(acceptedDays).toEqual(['2000-02-29', '2024-02-29']);
+
+    for (const value of ['2023-02-29', '1900-02-29']) {
+      const response = await push(
+        device.apiKey,
+        request({ changes: { meals: [mealWithDay(crypto.randomUUID(), value)] } }),
+      );
+      expect(response.status, value).toBe(422);
+      expect((await readJson<ApiErrorBody>(response)).message, value).toContain(
+        'changes.meals.0.businessDay',
+      );
+    }
+    // 非闰年日期未入库：库里仍只有两条合法闰日。
+    expect(await countRows('meals')).toBe(2);
+  });
+
+  it('合法值 2026-12-09 → 200 且可读出（不误伤）', async () => {
+    const device = await registerDevice();
+    const mealId = crypto.randomUUID();
+    const body = await pushOk(
+      device.apiKey,
+      request({ changes: { meals: [mealWithDay(mealId, '2026-12-09')] } }),
+    );
+    expect(body.accepted.meals).toBe(1);
+
+    const listed = await listedMeals(device.apiKey);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.id).toBe(mealId);
+    expect(listed[0]?.businessDay).toBe('2026-12-09');
+  });
+
+  it('同一批混入非法日期 → 整批 422，合法条也不入库', async () => {
+    const device = await registerDevice();
+    const response = await push(
+      device.apiKey,
+      request({
+        changes: {
+          meals: [
+            mealWithDay(crypto.randomUUID(), '2026-12-09'),
+            mealWithDay(crypto.randomUUID(), '2026-02-30'),
+          ],
+        },
+      }),
+    );
+    expect(response.status).toBe(422);
+    expect(await countRows('meals')).toBe(0);
+    expect(await countRows('sync_batches')).toBe(0);
+  });
+
+  it('journals / advices 的 businessDay 同样校验', async () => {
+    const device = await registerDevice();
+
+    const journalResponse = await push(
+      device.apiKey,
+      request({
+        changes: { journals: [journalBody(crypto.randomUUID(), '日记', iso(0), '2026-02-30')] },
+      }),
+    );
+    expect(journalResponse.status).toBe(422);
+    expect((await readJson<ApiErrorBody>(journalResponse)).message).toContain(
+      'changes.journals.0.businessDay',
+    );
+
+    const adviceResponse = await push(
+      device.apiKey,
+      request({
+        changes: {
+          advices: [adviceBody(crypto.randomUUID(), 'journal', '建议', iso(0), '2026-13-45')],
+        },
+      }),
+    );
+    expect(adviceResponse.status).toBe(422);
+    expect((await readJson<ApiErrorBody>(adviceResponse)).message).toContain(
+      'changes.advices.0.businessDay',
+    );
+
+    expect(await countRows('journals')).toBe(0);
+    expect(await countRows('advices')).toBe(0);
+    expect(await countRows('sync_batches')).toBe(0);
+  });
+});
+
 describe('响应计数与混合批次', () => {
   it('同一批次内 upsert 后删除：删除优先，子行清理', async () => {
     const device = await registerDevice();
