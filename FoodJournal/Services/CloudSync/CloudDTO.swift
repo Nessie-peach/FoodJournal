@@ -18,7 +18,9 @@ enum CloudSchema {
 // MARK: - 统一 JSON 编解码
 
 /// 云端契约唯一的 JSON 编解码配置：
-/// - 日期统一 ISO8601（`Z` 表示 UTC，等价于 +00:00 偏移），避免调用方各自设置
+/// - 编码：日期统一秒级 ISO8601（`2026-10-27T12:00:01Z`），与 push 契约一致，已由服务端验证
+/// - 解码：同时接受服务端 `toIso` 的毫秒格式（`2026-12-07T12:00:00.000Z`）、
+///   秒级（`...T12:00:00Z`）、时区偏移（`+08:00`）与任意位数小数秒
 /// - 未知字段忽略（Codable 默认行为），便于服务端先行加字段
 enum CloudJSON {
     static func makeEncoder() -> JSONEncoder {
@@ -28,9 +30,33 @@ enum CloudJSON {
         return encoder
     }
 
+    /// 读取端点的时间戳格式与 push 不同：服务端 `server/src/util/time.ts` 的 `toIso`
+    /// 直接用 `Date.toISOString()`，**带 3 位毫秒**（`2026-12-07T12:00:00.000Z`）。
+    /// `.iso8601` 策略的宽松程度随 Foundation 实现变化 —— 本机 iOS 27 + Swift 6 运行时已接受
+    /// 小数秒，但严格实现（以及历史上基于 `ISO8601DateFormatter.withInternetDateTime` 的实现）
+    /// 会直接拒绝；DTO 契约不应依赖这种隐式差异，因此显式固定可接受集合。
+    ///
+    /// `Date.ISO8601FormatStyle` 是 Sendable 值类型，无需共享可变 formatter；它同时接受：
+    /// - `2026-12-07T12:00:00.000Z` / `2026-12-07T12:00:00.123456Z`（任意位数小数秒）
+    /// - `2026-12-07T12:00:00Z`（秒级，既有桩数据与请求侧编码格式）
+    /// - `2026-12-07T20:00:00+08:00`（带偏移）
+    ///
+    /// 解析失败抛 `DecodingError.dataCorrupted`（含原始时间戳，便于定位契约问题），
+    /// **不静默回退到 `.now`** —— 静默兜底会把服务端格式变更伪装成正常数据。
     static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            do {
+                return try Date(raw, strategy: Date.ISO8601FormatStyle())
+            } catch {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "无法解析 ISO8601 时间戳：\(raw)"
+                )
+            }
+        }
         return decoder
     }
 
@@ -65,6 +91,12 @@ enum CloudDateFormat {
     /// 某时刻的**自然日**的 `yyyy-MM-dd`（健康快照口径）
     static func calendarDayString(_ date: Date, calendar: Calendar = .current) -> String {
         dayString(calendar.startOfDay(for: date), calendar: calendar)
+    }
+
+    /// 查询参数里的时间戳：秒级 ISO8601（`2026-10-27T12:00:01Z`，UTC）。
+    /// 服务端 `parseIsoInstant` 的正则要求带时区，`Z` 满足；与 `toIsoSeconds` 口径一致。
+    static func instantString(_ date: Date) -> String {
+        Date.ISO8601FormatStyle().format(date)
     }
 }
 
@@ -433,6 +465,224 @@ struct SyncPushResponse: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - 读取端点 DTO（GET /v1/*，服务端只读响应）
+
+/// 任意 JSON 值。
+///
+/// 服务端 `HealthSnapshot.healthKit` / `garmin` 只声明为 object（`additionalProperties: true`），
+/// 内容是历史上 push 上来的 JSON；读取层如实保留原始结构，不在解码时套用 `HealthKitMetricsDTO`
+/// / `GarminMetricsDTO`，避免一条旧快照（缺 `hrvMetric` 等必填字段）拖垮整页或整份导出。
+indirect enum CloudJSONValue: Codable, Equatable, Sendable {
+    case object([String: CloudJSONValue])
+    case array([CloudJSONValue])
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+            return
+        }
+        if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+            return
+        }
+        if let value = try? container.decode(Double.self) {
+            self = .number(value)
+            return
+        }
+        if let value = try? container.decode(String.self) {
+            self = .string(value)
+            return
+        }
+        if let value = try? container.decode([CloudJSONValue].self) {
+            self = .array(value)
+            return
+        }
+        if let value = try? container.decode([String: CloudJSONValue].self) {
+            self = .object(value)
+            return
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container, debugDescription: "无法识别的 JSON 值"
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .object(let value): try container.encode(value)
+        case .array(let value): try container.encode(value)
+        case .string(let value): try container.encode(value)
+        case .number(let value): try container.encode(value)
+        case .bool(let value): try container.encode(value)
+        case .null: try container.encodeNil()
+        }
+    }
+
+    /// 取对象成员（非 object 或键不存在时 nil），便于读取 `healthKit.activeKcal` 之类字段
+    subscript(key: String) -> CloudJSONValue? {
+        guard case .object(let members) = self else { return nil }
+        return members[key]
+    }
+}
+
+/// 列表 envelope 的 `page`：`nextCursor` 为 null 表示没有下一页（游标不透明，客户端不解析内容）
+struct CloudPageInfo: Codable, Equatable, Sendable {
+    var limit: Int
+    var nextCursor: String?
+}
+
+/// 列表响应 envelope（服务端 `read/query.ts` 的 `listEnvelope`）：
+/// `{schemaVersion, generatedAt, timeZone, businessDayBoundaryHour, data, page}`
+struct CloudListEnvelope<Item: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    var schemaVersion: Int
+    var generatedAt: Date
+    var timeZone: String
+    var businessDayBoundaryHour: Int
+    var data: [Item]
+    var page: CloudPageInfo
+}
+
+/// `GET /v1/me`：当前凭据对应的账户 / 主体 / scope（不含任何完整 key）
+struct CloudMe: Codable, Equatable, Sendable {
+    struct Account: Codable, Equatable, Sendable {
+        var id: String
+        /// `"anonymous"` / `"user"`
+        var type: String
+        var createdAt: Date
+    }
+
+    /// 设备 key 与只读 client key 的字段并集：`platform`/`appVersion`/`lastSeenAt` 仅设备，
+    /// `lastUsedAt` 仅 client，其余按端点必填；缺失字段解码为 nil。
+    struct Principal: Codable, Equatable, Sendable {
+        /// `"device"` / `"client"`
+        var type: String
+        var id: String
+        var keyPrefix: String
+        var name: String?
+        var platform: String?
+        var appVersion: String?
+        var createdAt: Date
+        var lastSeenAt: Date?
+        var lastUsedAt: Date?
+    }
+
+    var account: Account
+    var principal: Principal
+    var scopes: [String]
+}
+
+/// 餐食里的菜品（服务端 `FoodItemDto`）
+struct CloudFoodItem: Codable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var calories: Double
+    var protein: Double
+    var carbs: Double
+    var fat: Double
+    var source: String?
+}
+
+/// 餐食照片元数据（服务端 `MealPhotoDto`）：`url` 是**相对路径**，取二进制要带 key 请求
+struct CloudMealPhoto: Codable, Equatable, Sendable {
+    var index: Int
+    var contentType: String
+    var sizeBytes: Int
+    var sha256: String
+    var url: String
+}
+
+/// 读取侧餐食（服务端 `MealDto`）：比 push 侧 `MealDTO` 多 `serverUpdatedAt` 与照片 `url`；
+/// `deletedAt` 只在 `/v1/export?includeDeleted=true` 时出现在 JSON 里（未删为 null）。
+struct CloudMeal: Codable, Equatable, Sendable {
+    var id: String
+    var occurredAt: Date
+    var businessDay: String
+    var mealType: String
+    var name: String
+    var items: [CloudFoodItem]
+    var photos: [CloudMealPhoto]
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// 读取侧体重（服务端 `WeightDto`）
+struct CloudWeight: Codable, Equatable, Sendable {
+    var id: String
+    var occurredAt: Date
+    var weightKg: Double
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// 读取侧小记（服务端 `JournalDto`）
+struct CloudJournal: Codable, Equatable, Sendable {
+    var id: String
+    var businessDay: String
+    var date: Date
+    var text: String
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// 读取侧建议（服务端 `AdviceDto`）：`channel` 为 `journal` / `exercise`
+struct CloudAdvice: Codable, Equatable, Sendable {
+    var id: String
+    var businessDay: String
+    var date: Date
+    var content: String
+    var generatedAt: Date
+    var modelTag: String
+    var channel: String
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// 读取侧运动（服务端 `WorkoutDto`）
+struct CloudWorkout: Codable, Equatable, Sendable {
+    var id: String
+    var uuid: String
+    var activityType: String
+    var durationMinutes: Double
+    var energyKcal: Double?
+    var startAt: Date
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// 读取侧健康快照（服务端 `HealthSnapshotDto`）：`workouts` 为同一归属日（UTC 自然日）的运动
+struct CloudHealthSnapshot: Codable, Equatable, Sendable {
+    var id: String
+    var date: Date
+    /// 原始 JSON 对象；缺失或服务端 JSON 损坏时为 null
+    var healthKit: CloudJSONValue?
+    var garmin: CloudJSONValue?
+    var workouts: [CloudWorkout]
+    var syncedAt: Date
+    var clientUpdatedAt: Date
+    var serverUpdatedAt: Date
+    var deletedAt: Date?
+}
+
+/// `GET /v1/export` 的 `data`：各实体全集（不分页；不含凭据 / account_id / R2 key）
+struct CloudExportData: Codable, Equatable, Sendable {
+    var meals: [CloudMeal]
+    var weights: [CloudWeight]
+    var journals: [CloudJournal]
+    var advices: [CloudAdvice]
+    var healthSnapshots: [CloudHealthSnapshot]
+    var workouts: [CloudWorkout]
+}
+
 // MARK: - 设备注册与健康检查
 
 struct DeviceRegistration: Codable, Equatable, Sendable {
@@ -447,7 +697,10 @@ struct DeviceRegistration: Codable, Equatable, Sendable {
 struct CloudHealth: Codable, Equatable, Sendable {
     var status: String
     var schemaVersion: Int
+    /// 服务端 `toIso` 的毫秒时间戳（`2026-12-07T12:00:00.000Z`），由 `CloudJSON.makeDecoder()` 兼容
     var serverTime: Date
+    /// 服务端 `/v1/health` 始终返回（`version.ts` 的 `MIN_APP_VERSION`，当前 `1.2`）；
+    /// 保留可选以兼容更早的简化实现，不把「缺失」当成错误。
     var minAppVersion: String?
 
     init(status: String, schemaVersion: Int, serverTime: Date, minAppVersion: String? = nil) {

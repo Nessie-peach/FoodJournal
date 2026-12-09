@@ -465,6 +465,53 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         }
         if let error { throw error }
     }
+
+    // MARK: - 只读端点
+
+    // 协调器测试只覆盖 push / health / register / 照片上传，读取端点不在本 Mock 的职责内。
+    // 这里选择 fatalError 而不是返回伪造的空 envelope：一旦有测试误用读取端点，
+    // 会立即以明确消息失败，而不是拿到「看起来正常但内容是假」的数据。
+    private func unimplementedRead(_ name: String) -> Never {
+        fatalError("MockCloudAPIClient 未实现只读端点 \(name)：协调器测试不应调用读取能力")
+    }
+
+    func fetchMe() async throws -> CloudMe { unimplementedRead("fetchMe") }
+
+    func fetchMeals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudMeal> {
+        unimplementedRead("fetchMeals")
+    }
+
+    func fetchMeal(id: String) async throws -> CloudEnvelope<CloudMeal> {
+        unimplementedRead("fetchMeal")
+    }
+
+    func fetchWeights(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWeight> {
+        unimplementedRead("fetchWeights")
+    }
+
+    func fetchJournals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudJournal> {
+        unimplementedRead("fetchJournals")
+    }
+
+    func fetchAdvices(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudAdvice> {
+        unimplementedRead("fetchAdvices")
+    }
+
+    func fetchHealthSnapshots(
+        _ query: CloudListQuery
+    ) async throws -> CloudListEnvelope<CloudHealthSnapshot> {
+        unimplementedRead("fetchHealthSnapshots")
+    }
+
+    func fetchWorkouts(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWorkout> {
+        unimplementedRead("fetchWorkouts")
+    }
+
+    func fetchExport(
+        includeDeleted: Bool, includePhotos: Bool
+    ) async throws -> CloudEnvelope<CloudExportData> {
+        unimplementedRead("fetchExport")
+    }
 }
 
 

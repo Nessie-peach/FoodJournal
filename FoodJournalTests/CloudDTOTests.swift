@@ -422,4 +422,157 @@ final class CloudDTOTests: XCTestCase {
         XCTAssertEqual(error.message, "请求过于频繁")
         XCTAssertFalse(error.localizedDescription.contains("Bearer"))
     }
+
+    // MARK: - 服务端时间戳解码（毫秒容错）
+
+    /// 服务端 `toIso`（`server/src/util/time.ts`）输出带 3 位毫秒；`/v1/health` 的
+    /// `serverTime` 就是该格式。此用例用服务端真实字符串锁死格式，不依赖客户端自编码的桩数据。
+    /// 回退实证：换成 `.iso8601` 后，该用例在严格 Foundation 运行时（拒绝小数秒）会失败；
+    /// 本机 iOS 27 运行时的 `.iso8601` 已放宽到接受小数秒，故该条断言在回退下仍通过（见报告）。
+    func testHealthDecodesServerMillisTimestamp() throws {
+        let json = #"""
+        {
+          "status": "ok",
+          "schemaVersion": 1,
+          "serverTime": "2026-12-07T12:00:00.000Z",
+          "minAppVersion": "1.2"
+        }
+        """#
+        let health = try CloudJSON.decode(CloudHealth.self, from: Data(json.utf8))
+        XCTAssertEqual(health.status, "ok")
+        XCTAssertEqual(health.schemaVersion, 1)
+        XCTAssertEqual(health.serverTime, Date(timeIntervalSince1970: 1_796_644_800))
+        XCTAssertEqual(health.minAppVersion, "1.2")
+    }
+
+    func testDecoderAcceptsSecondPrecisionTimestamp() throws {
+        let json = #"""
+        {"status":"ok","schemaVersion":1,"serverTime":"2026-12-07T12:00:00Z"}
+        """#
+        let health = try CloudJSON.decode(CloudHealth.self, from: Data(json.utf8))
+        XCTAssertEqual(health.serverTime, Date(timeIntervalSince1970: 1_796_644_800))
+        XCTAssertNil(health.minAppVersion, "缺失的 minAppVersion 保持 nil，不报错")
+    }
+
+    func testDecoderAcceptsTimezoneOffset() throws {
+        // 2026-12-07T20:00:00+08:00 与 2026-12-07T12:00:00Z 是同一时刻
+        let json = #"""
+        {"status":"ok","schemaVersion":1,"serverTime":"2026-12-07T20:00:00+08:00"}
+        """#
+        let health = try CloudJSON.decode(CloudHealth.self, from: Data(json.utf8))
+        XCTAssertEqual(health.serverTime, Date(timeIntervalSince1970: 1_796_644_800))
+    }
+
+    func testDecoderAcceptsSixDigitFractionalSeconds() throws {
+        let json = #"""
+        {"status":"ok","schemaVersion":1,"serverTime":"2026-12-07T12:00:00.123456Z"}
+        """#
+        let health = try CloudJSON.decode(CloudHealth.self, from: Data(json.utf8))
+        XCTAssertEqual(
+            health.serverTime.timeIntervalSince1970, 1_796_644_800.123456, accuracy: 0.000_001
+        )
+    }
+
+    func testInvalidTimestampThrowsInsteadOfSilentlyUsingNow() {
+        let json = #"""
+        {"status":"ok","schemaVersion":1,"serverTime":"2026-12-07 12:00:00"}
+        """#
+        XCTAssertThrowsError(try CloudJSON.decode(CloudHealth.self, from: Data(json.utf8))) { error in
+            guard case DecodingError.dataCorrupted(let context) = error else {
+                return XCTFail("应为 DecodingError.dataCorrupted，实际：\(String(describing: error))")
+            }
+            XCTAssertTrue(
+                context.debugDescription.contains("2026-12-07 12:00:00"),
+                "错误应包含无法解析的原始时间戳，实际：\(context.debugDescription)"
+            )
+        }
+    }
+
+    // MARK: - 读取侧 DTO 形状
+
+    func testReadMealDecodesServerShapeWithMillisPhotoURLAndUnknownFields() throws {
+        let json = #"""
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "occurredAt": "2026-12-07T12:00:00.000Z",
+          "businessDay": "2026-12-07",
+          "mealType": "lunch",
+          "name": "牛肉面",
+          "items": [
+            {"id": "f1", "name": "牛肉面", "calories": 520, "protein": 28,
+             "carbs": 60, "fat": 16, "source": null}
+          ],
+          "photos": [
+            {"index": 0, "contentType": "image/jpeg", "sizeBytes": 182344,
+             "sha256": "abc123",
+             "url": "/v1/meals/00000000-0000-4000-8000-000000000001/photos/0"}
+          ],
+          "clientUpdatedAt": "2026-12-07T12:01:00.000Z",
+          "serverUpdatedAt": "2026-12-07T12:01:05.123Z",
+          "photosInlineBase64": null
+        }
+        """#
+        let meal = try CloudJSON.decode(CloudMeal.self, from: Data(json.utf8))
+        XCTAssertEqual(meal.id, "00000000-0000-4000-8000-000000000001")
+        XCTAssertEqual(meal.occurredAt, Date(timeIntervalSince1970: 1_796_644_800))
+        XCTAssertEqual(meal.photos.first?.url, "/v1/meals/00000000-0000-4000-8000-000000000001/photos/0")
+        XCTAssertEqual(meal.serverUpdatedAt.timeIntervalSince1970, 1_796_644_865.123, accuracy: 0.000_001)
+        XCTAssertNil(meal.deletedAt, "列表/详情不带 deletedAt；导出未删行为 null")
+        XCTAssertNil(meal.items.first?.source, "source 显式为 null 时保持 nil")
+    }
+
+    func testReadListEnvelopeDecodesPageAndMillisTimestamps() throws {
+        let json = #"""
+        {
+          "schemaVersion": 1,
+          "generatedAt": "2026-12-09T08:13:35.987Z",
+          "timeZone": "UTC",
+          "businessDayBoundaryHour": 4,
+          "data": [
+            {
+              "id": "00000000-0000-4000-8000-000000000002",
+              "occurredAt": "2026-12-07T12:00:00.000Z",
+              "weightKg": 70.5,
+              "clientUpdatedAt": "2026-12-07T12:00:00.000Z",
+              "serverUpdatedAt": "2026-12-07T12:00:01.000Z"
+            }
+          ],
+          "page": {"limit": 100, "nextCursor": "eyJ2IjoxfQ"}
+        }
+        """#
+        let envelope = try CloudJSON.decode(CloudListEnvelope<CloudWeight>.self, from: Data(json.utf8))
+        XCTAssertEqual(envelope.schemaVersion, 1)
+        XCTAssertEqual(envelope.timeZone, "UTC")
+        XCTAssertEqual(envelope.businessDayBoundaryHour, 4)
+        XCTAssertEqual(envelope.data.map(\.weightKg), [70.5])
+        XCTAssertEqual(envelope.page.limit, 100)
+        XCTAssertEqual(envelope.page.nextCursor, "eyJ2IjoxfQ")
+    }
+
+    func testReadSnapshotKeepsRawHealthJSONAndNestedWorkouts() throws {
+        let json = #"""
+        {
+          "id": "00000000-0000-4000-8000-000000000003",
+          "date": "2026-12-07T00:00:00.000Z",
+          "healthKit": {"activeKcal": 620, "hrvMS": 42, "hrvSource": "apple-sdnn"},
+          "garmin": null,
+          "workouts": [
+            {"id": "w1", "uuid": "WORKOUT-1", "activityType": "37",
+             "durationMinutes": 32, "energyKcal": null,
+             "startAt": "2026-12-07T07:40:00.000Z",
+             "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+             "serverUpdatedAt": "2026-12-07T08:00:02.000Z"}
+          ],
+          "syncedAt": "2026-12-07T08:00:00.000Z",
+          "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+          "serverUpdatedAt": "2026-12-07T08:00:02.000Z"
+        }
+        """#
+        let snapshot = try CloudJSON.decode(CloudHealthSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.healthKit?["activeKcal"], CloudJSONValue.number(620))
+        XCTAssertEqual(snapshot.healthKit?["hrvSource"], CloudJSONValue.string("apple-sdnn"))
+        XCTAssertNil(snapshot.garmin, "garmin 为 null 时保持 nil")
+        XCTAssertEqual(snapshot.workouts.count, 1)
+        XCTAssertNil(snapshot.workouts.first?.energyKcal, "缺失消耗保持 nil，不用 0")
+    }
 }

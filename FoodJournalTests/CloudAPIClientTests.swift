@@ -19,6 +19,15 @@ final class CloudAPIClientTests: XCTestCase {
         return CloudAPIClient(config: config, session: StubURLProtocol.makeSession())
     }
 
+    /// 查询参数 → 字典（同名参数只保留最后一个；本契约没有重复参数）
+    private static func queryValues(_ request: URLRequest) -> [String: String] {
+        guard let url = request.url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems
+        else { return [:] }
+        return Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+    }
+
     // MARK: - health
 
     func testHealthSendsBearerAndDecodes() async throws {
@@ -177,6 +186,403 @@ final class CloudAPIClientTests: XCTestCase {
             XCTAssertEqual(error.code, .payloadTooLarge)
         } catch {
             XCTFail("错误类型应为 CloudAPIError")
+        }
+    }
+
+    // MARK: - 只读端点
+
+    /// 读取端点统一用服务端真实响应形状（`toIso` → 带 `.000Z` 毫秒）构造 stub JSON，
+    /// 确保客户端不依赖「自己编码的秒级桩数据」。
+    func testFetchMeDecodesAccountPrincipalAndScopes() async throws {
+        let expectedAuthorization = "Bearer \(placeholderKey)"
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/v1/me")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), expectedAuthorization)
+            XCTAssertNil(Self.queryValues(request)["limit"], "me 不接受分页参数")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "account": {"id": "acct-1", "type": "anonymous",
+                              "createdAt": "2026-12-07T12:00:00.000Z"},
+                  "principal": {"type": "device", "id": "dev-1",
+                                "keyPrefix": "fjdev_ab12", "name": "iPhone",
+                                "platform": "ios", "appVersion": "1.2",
+                                "createdAt": "2026-12-07T12:00:00.000Z",
+                                "lastSeenAt": "2026-12-08T09:30:00.000Z"},
+                  "scopes": ["sync:write", "read:self"]
+                }
+                """#.utf8)
+            )
+        }
+
+        let me = try await makeClient().fetchMe()
+        XCTAssertEqual(me.account.id, "acct-1")
+        XCTAssertEqual(me.account.type, "anonymous")
+        XCTAssertEqual(me.principal.type, "device")
+        XCTAssertEqual(me.principal.keyPrefix, "fjdev_ab12")
+        XCTAssertEqual(me.principal.platform, "ios")
+        XCTAssertNil(me.principal.lastUsedAt, "client key 的 lastUsedAt 在设备主体上缺失")
+        XCTAssertEqual(me.scopes, ["sync:write", "read:self"])
+    }
+
+    func testFetchMealsSendsFiltersAndDecodesPageCursor() async throws {
+        let expectedAuthorization = "Bearer \(placeholderKey)"
+        let mealID = "00000000-0000-4000-8000-000000000001"
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/meals")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), expectedAuthorization)
+            let query = Self.queryValues(request)
+            XCTAssertEqual(query["limit"], "20")
+            XCTAssertEqual(query["cursor"], "cur-1")
+            XCTAssertEqual(query["businessDayFrom"], "2026-12-06")
+            XCTAssertEqual(query["businessDayTo"], "2026-12-08")
+            XCTAssertNil(query["from"], "meals 不支持 from/to，不应发送")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1,
+                  "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC",
+                  "businessDayBoundaryHour": 4,
+                  "data": [
+                    {
+                      "id": "00000000-0000-4000-8000-000000000001",
+                      "occurredAt": "2026-12-07T12:00:00.000Z",
+                      "businessDay": "2026-12-07",
+                      "mealType": "lunch",
+                      "name": "牛肉面",
+                      "items": [],
+                      "photos": [
+                        {"index": 0, "contentType": "image/jpeg", "sizeBytes": 182344,
+                         "sha256": "abc123",
+                         "url": "/v1/meals/00000000-0000-4000-8000-000000000001/photos/0"}
+                      ],
+                      "clientUpdatedAt": "2026-12-07T12:01:00.000Z",
+                      "serverUpdatedAt": "2026-12-07T12:01:05.123Z"
+                    }
+                  ],
+                  "page": {"limit": 20, "nextCursor": "next-cursor-abc"}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchMeals(
+            CloudListQuery(
+                limit: 20, cursor: "cur-1",
+                businessDayFrom: "2026-12-06", businessDayTo: "2026-12-08"
+            )
+        )
+        XCTAssertEqual(page.data.count, 1)
+        XCTAssertEqual(page.data.first?.id, mealID)
+        XCTAssertEqual(page.data.first?.photos.first?.url, "/v1/meals/\(mealID)/photos/0")
+        XCTAssertEqual(page.page.nextCursor, "next-cursor-abc")
+        XCTAssertEqual(page.timeZone, "UTC")
+        XCTAssertEqual(page.businessDayBoundaryHour, 4)
+    }
+
+    func testFetchMealDetailDecodesItemEnvelopeWithoutPage() async throws {
+        let mealID = "00000000-0000-4000-8000-000000000009"
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/meals/\(mealID)")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1,
+                  "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC",
+                  "businessDayBoundaryHour": 4,
+                  "data": {
+                    "id": "00000000-0000-4000-8000-000000000009",
+                    "occurredAt": "2026-12-07T12:00:00.000Z",
+                    "businessDay": "2026-12-07",
+                    "mealType": "lunch",
+                    "name": "牛肉面",
+                    "items": [],
+                    "photos": [],
+                    "clientUpdatedAt": "2026-12-07T12:01:00.000Z",
+                    "serverUpdatedAt": "2026-12-07T12:01:05.123Z"
+                  }
+                }
+                """#.utf8)
+            )
+        }
+
+        let envelope = try await makeClient().fetchMeal(id: mealID)
+        XCTAssertEqual(envelope.data.id, mealID)
+        XCTAssertEqual(envelope.data.name, "牛肉面")
+    }
+
+    func testFetchMealNotFoundMapsToNotFound() async {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/meals/missing")
+            return .init(
+                status: 404,
+                body: Data(#"{"code":"not_found","message":"meal not found","requestId":"req-404"}"#.utf8),
+                headers: ["X-Request-Id": "req-404"]
+            )
+        }
+        do {
+            _ = try await makeClient().fetchMeal(id: "missing")
+            XCTFail("404 应当抛错")
+        } catch let error as CloudAPIError {
+            XCTAssertEqual(error.code, .notFound, "404 必须映射为可区分的 notFound")
+            XCTAssertEqual(error.statusCode, 404)
+            XCTAssertEqual(error.requestId, "req-404")
+        } catch {
+            XCTFail("错误类型应为 CloudAPIError：\(error)")
+        }
+    }
+
+    func testFetchWeightsSendsSecondPrecisionInstantRange() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/weights")
+            let query = Self.queryValues(request)
+            // 服务端 parseIsoInstant 的正在要求带时区；秒级 UTC 是 push 侧同一口径
+            XCTAssertEqual(query["from"], "2027-01-15T08:00:00Z")
+            XCTAssertEqual(query["to"], "2027-01-16T08:00:00Z")
+            XCTAssertNil(query["businessDayFrom"], "weights 不支持业务日过滤")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1, "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC", "businessDayBoundaryHour": 4,
+                  "data": [
+                    {"id": "w-1", "occurredAt": "2026-12-07T12:00:00.000Z",
+                     "weightKg": 70.5,
+                     "clientUpdatedAt": "2026-12-07T12:00:00.000Z",
+                     "serverUpdatedAt": "2026-12-07T12:00:01.000Z"}
+                  ],
+                  "page": {"limit": 100, "nextCursor": null}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchWeights(
+            CloudListQuery(
+                from: Date(timeIntervalSince1970: 1_800_000_000),
+                to: Date(timeIntervalSince1970: 1_800_086_400)
+            )
+        )
+        XCTAssertEqual(page.data.first?.weightKg, 70.5)
+        XCTAssertNil(page.page.nextCursor, "nextCursor 为 null 表示最后一页")
+    }
+
+    func testFetchJournalsSendsBusinessDayRange() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/journals")
+            let query = Self.queryValues(request)
+            XCTAssertEqual(query["businessDayFrom"], "2026-12-07")
+            XCTAssertEqual(query["businessDayTo"], "2026-12-08")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1, "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC", "businessDayBoundaryHour": 4,
+                  "data": [
+                    {"id": "j-1", "businessDay": "2026-12-07",
+                     "date": "2026-12-07T04:00:00.000Z", "text": "今天还行",
+                     "clientUpdatedAt": "2026-12-07T12:00:00.000Z",
+                     "serverUpdatedAt": "2026-12-07T12:00:01.000Z"}
+                  ],
+                  "page": {"limit": 100, "nextCursor": null}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchJournals(
+            CloudListQuery(businessDayFrom: "2026-12-07", businessDayTo: "2026-12-08")
+        )
+        XCTAssertEqual(page.data.first?.text, "今天还行")
+        XCTAssertEqual(page.data.first?.businessDay, "2026-12-07")
+    }
+
+    func testFetchAdvicesSendsChannelFilter() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/advices")
+            XCTAssertEqual(Self.queryValues(request)["channel"], "exercise")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1, "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC", "businessDayBoundaryHour": 4,
+                  "data": [
+                    {"id": "a-1", "businessDay": "2026-12-07",
+                     "date": "2026-12-07T04:00:00.000Z", "content": "多走路",
+                     "generatedAt": "2026-12-07T04:00:03.000Z",
+                     "modelTag": "glm-4.7", "channel": "exercise",
+                     "clientUpdatedAt": "2026-12-07T04:00:03.000Z",
+                     "serverUpdatedAt": "2026-12-07T04:00:04.000Z"}
+                  ],
+                  "page": {"limit": 100, "nextCursor": null}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchAdvices(CloudListQuery(channel: .exercise))
+        XCTAssertEqual(page.data.first?.channel, "exercise")
+        XCTAssertEqual(page.data.first?.modelTag, "glm-4.7")
+    }
+
+    func testFetchHealthSnapshotsDecodesNestedWorkouts() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/health-snapshots")
+            let query = Self.queryValues(request)
+            XCTAssertEqual(query["from"], "2027-01-15T08:00:00Z")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1, "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC", "businessDayBoundaryHour": 4,
+                  "data": [
+                    {
+                      "id": "s-1", "date": "2026-12-07T00:00:00.000Z",
+                      "healthKit": {"activeKcal": 620},
+                      "garmin": {"hrvLastNightAvg": 46},
+                      "workouts": [
+                        {"id": "w-1", "uuid": "WORKOUT-1", "activityType": "37",
+                         "durationMinutes": 32, "energyKcal": 280,
+                         "startAt": "2026-12-07T07:40:00.000Z",
+                         "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+                         "serverUpdatedAt": "2026-12-07T08:00:02.000Z"}
+                      ],
+                      "syncedAt": "2026-12-07T08:00:00.000Z",
+                      "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+                      "serverUpdatedAt": "2026-12-07T08:00:02.000Z"
+                    }
+                  ],
+                  "page": {"limit": 100, "nextCursor": "cursor-2"}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchHealthSnapshots(
+            CloudListQuery(from: Date(timeIntervalSince1970: 1_800_000_000))
+        )
+        XCTAssertEqual(page.data.first?.workouts.count, 1)
+        XCTAssertEqual(page.data.first?.workouts.first?.activityType, "37")
+        XCTAssertEqual(page.data.first?.healthKit?["activeKcal"], CloudJSONValue.number(620))
+        XCTAssertEqual(page.page.nextCursor, "cursor-2")
+    }
+
+    func testFetchWorkoutsDecodesList() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/workouts")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1, "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC", "businessDayBoundaryHour": 4,
+                  "data": [
+                    {"id": "w-1", "uuid": "WORKOUT-1", "activityType": "running",
+                     "durationMinutes": 30, "energyKcal": null,
+                     "startAt": "2026-12-07T07:40:00.000Z",
+                     "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+                     "serverUpdatedAt": "2026-12-07T08:00:02.000Z"}
+                  ],
+                  "page": {"limit": 100, "nextCursor": null}
+                }
+                """#.utf8)
+            )
+        }
+
+        let page = try await makeClient().fetchWorkouts(CloudListQuery())
+        XCTAssertEqual(page.data.first?.uuid, "WORKOUT-1")
+        XCTAssertNil(page.data.first?.energyKcal)
+    }
+
+    func testFetchExportDecodesNestedDataAndSendsFlags() async throws {
+        StubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/export")
+            let query = Self.queryValues(request)
+            XCTAssertEqual(query["includeDeleted"], "true")
+            XCTAssertEqual(query["includePhotos"], "false")
+            return .init(
+                status: 200,
+                body: Data(#"""
+                {
+                  "schemaVersion": 1,
+                  "generatedAt": "2026-12-09T08:13:35.987Z",
+                  "timeZone": "UTC",
+                  "businessDayBoundaryHour": 4,
+                  "data": {
+                    "meals": [
+                      {"id": "m-1", "occurredAt": "2026-12-07T12:00:00.000Z",
+                       "businessDay": "2026-12-07", "mealType": "lunch", "name": "牛肉面",
+                       "items": [], "photos": [],
+                       "clientUpdatedAt": "2026-12-07T12:01:00.000Z",
+                       "serverUpdatedAt": "2026-12-07T12:01:05.123Z",
+                       "deletedAt": "2026-12-08T00:00:00.000Z"}
+                    ],
+                    "weights": [],
+                    "journals": [],
+                    "advices": [],
+                    "healthSnapshots": [
+                      {"id": "s-1", "date": "2026-12-07T00:00:00.000Z",
+                       "healthKit": null, "garmin": null, "workouts": [],
+                       "syncedAt": "2026-12-07T08:00:00.000Z",
+                       "clientUpdatedAt": "2026-12-07T08:00:00.000Z",
+                       "serverUpdatedAt": "2026-12-07T08:00:02.000Z",
+                       "deletedAt": null}
+                    ],
+                    "workouts": []
+                  }
+                }
+                """#.utf8)
+            )
+        }
+
+        let envelope = try await makeClient().fetchExport(includeDeleted: true, includePhotos: false)
+        XCTAssertEqual(envelope.data.meals.count, 1)
+        XCTAssertEqual(envelope.data.meals.first?.id, "m-1")
+        XCTAssertNotNil(envelope.data.meals.first?.deletedAt, "includeDeleted=true 时墓碑带 deletedAt")
+        XCTAssertEqual(envelope.data.healthSnapshots.count, 1)
+        XCTAssertNil(envelope.data.healthSnapshots.first?.healthKit)
+        XCTAssertTrue(envelope.data.weights.isEmpty)
+    }
+
+    func testFetchListRejectsOutOfRangeLimitWithoutRequest() async {
+        StubURLProtocol.setHandler { _ in
+            XCTFail("limit 非法时不应发起网络请求")
+            return .init(status: 500, body: Data())
+        }
+        for limit in [0, 201] {
+            do {
+                _ = try await makeClient().fetchMeals(CloudListQuery(limit: limit))
+                XCTFail("limit=\(limit) 应失败")
+            } catch let error as CloudAPIError {
+                XCTAssertEqual(error.code, .unknown)
+            } catch {
+                XCTFail("错误类型应为 CloudAPIError：\(error)")
+            }
+        }
+    }
+
+    func testReadWithoutDeviceKeyFailsAsNotConfigured() async {
+        StubURLProtocol.setHandler { _ in
+            XCTFail("未配置设备 key 时不应发起网络请求")
+            return .init(status: 500, body: Data())
+        }
+        do {
+            _ = try await makeClient(deviceKey: nil).fetchMe()
+            XCTFail("应当抛 notConfigured")
+        } catch let error as CloudAPIError {
+            XCTAssertEqual(error.code, .notConfigured)
+        } catch {
+            XCTFail("错误类型应为 CloudAPIError：\(error)")
         }
     }
 

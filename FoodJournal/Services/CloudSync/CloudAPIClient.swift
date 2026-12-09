@@ -16,6 +16,70 @@ protocol CloudAPIClientProtocol: Sendable {
     func push(_ request: SyncPushRequest) async throws -> SyncPushResponse
     /// `PUT /v1/meals/{id}/photos/{index}`
     func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws
+
+    // MARK: - 只读端点（GET /v1/*；只返回模型，不做任何本地持久化）
+
+    /// `GET /v1/me`：账户 / 主体 / scope
+    func fetchMe() async throws -> CloudMe
+    /// `GET /v1/meals`：游标分页，支持 `businessDayFrom/To`
+    func fetchMeals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudMeal>
+    /// `GET /v1/meals/{id}`：单条详情，`data` 为对象（无 `page`）
+    func fetchMeal(id: String) async throws -> CloudEnvelope<CloudMeal>
+    /// `GET /v1/weights`：游标分页，支持 `from/to`
+    func fetchWeights(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWeight>
+    /// `GET /v1/journals`：游标分页，支持 `businessDayFrom/To`
+    func fetchJournals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudJournal>
+    /// `GET /v1/advices`：游标分页，支持 `businessDayFrom/To` + `channel`
+    func fetchAdvices(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudAdvice>
+    /// `GET /v1/health-snapshots`：游标分页，`data[].workouts` 内嵌同日运动
+    func fetchHealthSnapshots(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudHealthSnapshot>
+    /// `GET /v1/workouts`：游标分页，支持 `from/to`
+    func fetchWorkouts(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWorkout>
+    /// `GET /v1/export`：全量快照（不分页；`data` 为各实体集合）
+    func fetchExport(includeDeleted: Bool, includePhotos: Bool) async throws -> CloudEnvelope<CloudExportData>
+}
+
+// MARK: - 读取查询参数
+
+/// 建议渠道（服务端 `parseAdviceChannel` 只接受 `journal` / `exercise`，其他值 400）
+enum CloudAdviceChannel: String, Codable, Equatable, Sendable, CaseIterable {
+    case journal
+    case exercise
+}
+
+/// 读取端点的查询参数集合。各端点只取自己支持的字段：
+/// - meals / journals / advices：`businessDayFrom` / `businessDayTo`（`YYYY-MM-DD`，`To` 排他）
+/// - weights / health-snapshots / workouts：`from` / `to`（ISO8601，`to` 排他）
+/// - advices：额外 `channel`
+/// - 全部列表：`limit`（1–200，缺省 100）/ `cursor`
+struct CloudListQuery: Equatable, Sendable {
+    /// 每页条数；服务端上限 200
+    var limit: Int?
+    /// 上一页的 `page.nextCursor`（不透明，原样回传）
+    var cursor: String?
+    var businessDayFrom: String?
+    var businessDayTo: String?
+    var from: Date?
+    var to: Date?
+    var channel: CloudAdviceChannel?
+
+    init(
+        limit: Int? = nil,
+        cursor: String? = nil,
+        businessDayFrom: String? = nil,
+        businessDayTo: String? = nil,
+        from: Date? = nil,
+        to: Date? = nil,
+        channel: CloudAdviceChannel? = nil
+    ) {
+        self.limit = limit
+        self.cursor = cursor
+        self.businessDayFrom = businessDayFrom
+        self.businessDayTo = businessDayTo
+        self.from = from
+        self.to = to
+        self.channel = channel
+    }
 }
 
 /// Cloudflare Worker 的 HTTP 客户端骨架（Sprint 1 不要求真实服务端）。
@@ -118,16 +182,139 @@ struct CloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         try await sendExpectingNoContent(request)
     }
 
+    // MARK: - 只读端点（GET /v1/*）
+
+    func fetchMe() async throws -> CloudMe {
+        try await get(path: "v1/me", query: [], as: CloudMe.self)
+    }
+
+    func fetchMeals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudMeal> {
+        let items = try Self.queryItems(query, businessDay: true, instant: false, channel: false)
+        return try await get(path: "v1/meals", query: items, as: CloudListEnvelope<CloudMeal>.self)
+    }
+
+    func fetchMeal(id: String) async throws -> CloudEnvelope<CloudMeal> {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard !id.isEmpty,
+              let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed)
+        else {
+            throw CloudAPIError(code: .invalidURL, message: "餐食标识无效")
+        }
+        return try await get(path: "v1/meals/\(encoded)", query: [], as: CloudEnvelope<CloudMeal>.self)
+    }
+
+    func fetchWeights(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWeight> {
+        let items = try Self.queryItems(query, businessDay: false, instant: true, channel: false)
+        return try await get(path: "v1/weights", query: items, as: CloudListEnvelope<CloudWeight>.self)
+    }
+
+    func fetchJournals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudJournal> {
+        let items = try Self.queryItems(query, businessDay: true, instant: false, channel: false)
+        return try await get(path: "v1/journals", query: items, as: CloudListEnvelope<CloudJournal>.self)
+    }
+
+    func fetchAdvices(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudAdvice> {
+        let items = try Self.queryItems(query, businessDay: true, instant: false, channel: true)
+        return try await get(path: "v1/advices", query: items, as: CloudListEnvelope<CloudAdvice>.self)
+    }
+
+    func fetchHealthSnapshots(
+        _ query: CloudListQuery
+    ) async throws -> CloudListEnvelope<CloudHealthSnapshot> {
+        let items = try Self.queryItems(query, businessDay: false, instant: true, channel: false)
+        return try await get(
+            path: "v1/health-snapshots", query: items,
+            as: CloudListEnvelope<CloudHealthSnapshot>.self
+        )
+    }
+
+    func fetchWorkouts(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudWorkout> {
+        let items = try Self.queryItems(query, businessDay: false, instant: true, channel: false)
+        return try await get(path: "v1/workouts", query: items, as: CloudListEnvelope<CloudWorkout>.self)
+    }
+
+    func fetchExport(
+        includeDeleted: Bool, includePhotos: Bool
+    ) async throws -> CloudEnvelope<CloudExportData> {
+        let items = [
+            URLQueryItem(name: "includeDeleted", value: includeDeleted ? "true" : "false"),
+            URLQueryItem(name: "includePhotos", value: includePhotos ? "true" : "false"),
+        ]
+        return try await get(
+            path: "v1/export", query: items, as: CloudEnvelope<CloudExportData>.self
+        )
+    }
+
+    /// 只读 GET：统一 Bearer 设备 key（不重试、不落库、不写缓存）
+    private func get<T: Decodable>(
+        path: String, query: [URLQueryItem], as type: T.Type
+    ) async throws -> T {
+        guard let deviceKey = config.deviceKey, !deviceKey.isEmpty else {
+            throw CloudAPIError(code: .notConfigured, message: "尚未注册设备，无法读取云端数据")
+        }
+        var request = try makeRequest(path: path, method: "GET", query: query)
+        request.setValue("Bearer \(deviceKey)", forHTTPHeaderField: "Authorization")
+        return try await send(request, as: T.self)
+    }
+
+    /// 组装查询参数。`limit` 在网络请求前校验（服务端同样只接受 1–200，非法会 400）；
+    /// 每个端点只发送自己支持的参数，多余字段静默忽略（避免误发服务端不认识的参数）。
+    private static func queryItems(
+        _ query: CloudListQuery,
+        businessDay: Bool,
+        instant: Bool,
+        channel: Bool
+    ) throws -> [URLQueryItem] {
+        var items: [URLQueryItem] = []
+
+        if let limit = query.limit {
+            guard (1...200).contains(limit) else {
+                throw CloudAPIError(code: .unknown, message: "limit 必须在 1…200 之间")
+            }
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        if let cursor = query.cursor, !cursor.isEmpty {
+            items.append(URLQueryItem(name: "cursor", value: cursor))
+        }
+        if businessDay {
+            if let from = query.businessDayFrom, !from.isEmpty {
+                items.append(URLQueryItem(name: "businessDayFrom", value: from))
+            }
+            if let to = query.businessDayTo, !to.isEmpty {
+                items.append(URLQueryItem(name: "businessDayTo", value: to))
+            }
+        }
+        if instant {
+            if let from = query.from {
+                items.append(URLQueryItem(name: "from", value: CloudDateFormat.instantString(from)))
+            }
+            if let to = query.to {
+                items.append(URLQueryItem(name: "to", value: CloudDateFormat.instantString(to)))
+            }
+        }
+        if channel, let channel = query.channel {
+            items.append(URLQueryItem(name: "channel", value: channel.rawValue))
+        }
+        return items
+    }
+
     // MARK: - 请求构造
 
     private func makeRequest(
         path: String,
         method: String,
+        query: [URLQueryItem] = [],
         body: Data? = nil
     ) throws -> URLRequest {
         let base = config.baseURL.absoluteString
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: base + "/" + path) else {
+        guard var components = URLComponents(string: base + "/" + path) else {
+            throw CloudAPIError(code: .invalidURL, message: "端点地址无效")
+        }
+        if !query.isEmpty {
+            components.queryItems = query
+        }
+        guard let url = components.url else {
             throw CloudAPIError(code: .invalidURL, message: "端点地址无效")
         }
         var request = URLRequest(url: url)
