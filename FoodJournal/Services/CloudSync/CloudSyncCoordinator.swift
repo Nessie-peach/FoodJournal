@@ -37,6 +37,13 @@ extension CloudOutboxStore: CloudOutboxStoreProtocol {}
 final class CloudSyncCoordinator {
     /// 单批最大条数（服务端限制 ≤100 条 / ≤5MB）
     static let batchLimit = 100
+    /// 单批最大 **UTF-8 字节**预算。
+    ///
+    /// 服务端 `MAX_PAYLOAD_BYTES = 5MB`，超限直接 413；而单条 `text`/`content` 可达 1,000,000 字符，
+    /// 100 条必然超限。这里按 4MB 组批，给 envelope / 编码差异留 1MB 余量。
+    nonisolated static let batchByteBudget = 4 * 1024 * 1024
+    /// 组批时为 envelope 与数组分隔符预留的固定开销（实际远小于此）
+    nonisolated static let batchEnvelopeOverhead = 4 * 1024
 
     private let context: ModelContext
     private let client: any CloudAPIClientProtocol
@@ -141,8 +148,9 @@ final class CloudSyncCoordinator {
         var success: (batchID: UUID?, uploaded: Int, at: Date)?
         // 失败文案；由最先失败的那一步写入，defer 只负责复位状态
         var failureMessage: String?
-        // 照片单张失败不影响批次成功，但要保留在状态里（收尾后再写入）
-        var photoErrorMessage: String?
+        // 成功后仍要留在状态里的提示（单条超限、照片校验跳过）；
+        // 必须在 `finishUpload` 清空 lastError 之后再写回，否则会被一并抹掉
+        var postSuccessNotice: String?
 
         // 单一出口：无论成功返回、提前返回还是抛错，都在这里复位 isUploading。
         defer {
@@ -151,11 +159,11 @@ final class CloudSyncCoordinator {
                 status.finishUpload(
                     batchID: success.batchID, uploaded: success.uploaded, at: success.at
                 )
+                if let postSuccessNotice {
+                    status.recordError(postSuccessNotice)
+                }
             } else {
                 status.failUpload(error: failureMessage ?? Self.fallbackErrorMessage)
-            }
-            if let photoErrorMessage {
-                status.recordError(photoErrorMessage)
             }
         }
 
@@ -167,49 +175,103 @@ final class CloudSyncCoordinator {
             }
 
             let batch = try buildBatch(rows: rows)
+
+            // E7：单条记录本身就超过字节预算 —— 不静默丢弃，挂起该行（停止自动重试）并记录原因。
+            if !batch.oversizedRows.isEmpty {
+                let message = Self.oversizedMessage(batch.oversizedRows)
+                for row in batch.oversizedRows {
+                    try? outbox.markFailed(
+                        row.id, error: message, nextAttemptAt: CloudOutboxStore.suspendedRetryDate
+                    )
+                }
+                postSuccessNotice = message
+            }
+
             guard !batch.changes.isEmpty else {
-                // 行对应的对象都不存在且操作未知：仍清理，避免永久卡在队列里
-                try outbox.markCompleted(rows.map(\.id))
+                // 行对应的对象都不存在且操作未知：仍清理它们，避免永久卡在队列里；
+                // 因字节预算未装进本批的行保持原样，下一次上传再发。
+                try outbox.markCompleted(batch.completedRowIDs)
                 success = (batchID: nil, uploaded: 0, at: now)
-                return rows.count
+                return batch.completedRowIDs.count
             }
 
             let request = SyncPushRequest(batchId: UUID(), sentAt: now, changes: batch.changes)
+            let response: SyncPushResponse
             do {
-                _ = try await client.push(request)
+                response = try await client.push(request)
             } catch {
-                let message = Self.errorMessage(error)
+                let message = Self.failureMessage(for: error)
                 failureMessage = message
-                for row in rows {
-                    do {
-                        try outbox.markFailed(
-                            row.id,
-                            error: message,
-                            nextAttemptAt: CloudOutboxStore.nextAttemptDate(
-                                attempts: row.attempts + 1, now: now
-                            )
-                        )
-                    } catch {
-                        // 退避写入失败不覆盖原始网络错误；状态仍由 defer 收尾
-                        break
-                    }
-                }
+                markFailed(
+                    rows: rows.filter { batch.completedRowIDs.contains($0.id) },
+                    message: message,
+                    retryable: Self.isRetryable(error),
+                    now: now
+                )
                 throw error
             }
 
-            try outbox.markCompleted(rows.map(\.id))
-            success = (batchID: request.batchId, uploaded: batch.changes.totalCount, at: now)
-
-            if photoUploadEnabled {
-                photoErrorMessage = await uploadPhotos(for: batch.meals)
+            // E2：`skipped` / `conflicts` 表示本批有记录没有落库（LWW 跳过 / 自然键冲突）。
+            // 旧实现只要 HTTP 2xx 就删整批，等于把服务端拒绝的数据从本地队列里静默抹掉。
+            let rejectedCount = response.skipped + response.conflicts
+            if rejectedCount > 0 {
+                let message = Self.rejectionMessage(response)
+                failureMessage = message
+                markFailed(
+                    rows: rows.filter { batch.completedRowIDs.contains($0.id) },
+                    message: message,
+                    retryable: true,
+                    now: now
+                )
+                throw CloudAPIError(code: .pushRejected, message: message)
             }
-            return rows.count
+
+            // E3：照片先于「删行」上传。摘要不一致属于不可重试的数据问题，
+            // 此时保留餐食行（而不是删完才发现照片没传成功），并挂起等人工处理。
+            if photoUploadEnabled {
+                let outcome = await uploadPhotos(for: batch.meals)
+                if let notice = outcome.notice {
+                    postSuccessNotice = [postSuccessNotice, notice]
+                        .compactMap { $0 }
+                        .joined(separator: "；")
+                }
+                if let failure = outcome.failure {
+                    let message = Self.failureMessage(for: failure)
+                    failureMessage = message
+                    markFailed(
+                        rows: rows.filter { batch.completedRowIDs.contains($0.id) },
+                        message: message,
+                        retryable: Self.isRetryable(failure),
+                        now: now
+                    )
+                    throw failure
+                }
+            }
+
+            try outbox.markCompleted(batch.completedRowIDs)
+            success = (batchID: request.batchId, uploaded: batch.changes.totalCount, at: now)
+            return batch.completedRowIDs.count
         } catch {
             // 取批 / 组批 / 标记完成等任意一步抛错：补齐可读文案，状态统一由 defer 复位
             if failureMessage == nil {
                 failureMessage = Self.errorMessage(error)
             }
             throw error
+        }
+    }
+
+    /// 失败行统一收口：可重试 → 指数退避；不可重试 → 挂起到远期（保留行、停止自动重试）。
+    /// 写退避本身失败时不覆盖原始错误，只中断后续写（与旧行为一致）。
+    private func markFailed(rows: [CloudOutbox], message: String, retryable: Bool, now: Date) {
+        for row in rows {
+            let nextAttemptAt = retryable
+                ? CloudOutboxStore.nextAttemptDate(attempts: row.attempts + 1, now: now)
+                : CloudOutboxStore.suspendedRetryDate
+            do {
+                try outbox.markFailed(row.id, error: message, nextAttemptAt: nextAttemptAt)
+            } catch {
+                break
+            }
         }
     }
 
@@ -224,77 +286,187 @@ final class CloudSyncCoordinator {
 
     // MARK: - 组批
 
-    /// 组批结果：DTO 变更 + 可上传照片的餐食（照片失败不影响主批次）
+    /// 单条记录本身超过预算（无法上送）的行
+    struct OversizedRow: Equatable {
+        var id: UUID
+        var entityType: String
+        /// 该条记录编码后的 UTF-8 字节数
+        var bytes: Int
+    }
+
+    /// 组批结果：DTO 变更 + 可上传照片的餐食（照片失败不影响主批次）。
     struct Batch {
         var changes: SyncChanges
         var meals: [Meal]
+        /// 进入本次请求的行（DTO 或墓碑）
+        var sentRowIDs: [UUID]
+        /// 无内容可发（未知实体类型）的行：无需上送，随成功一起清理
+        var discardedRowIDs: [UUID]
+        /// 单条就超过字节预算、无法上送的行（挂起并提示，不参与本次请求）
+        var oversizedRows: [OversizedRow]
+
+        /// 本次可以清理的行（真正发送的 + 无需发送的）
+        var completedRowIDs: [UUID] { sentRowIDs + discardedRowIDs }
     }
 
-    /// 把 outbox 行映射为 DTO。同 `(entityType, entityID)` 只保留一行，故无需去重。
-    func buildBatch(rows: [CloudOutbox]) throws -> Batch {
+    /// 行 → 可测量、可追加的组批元素
+    private enum BatchElement {
+        case meal(MealDTO, Meal)
+        case weight(WeightDTO)
+        case journal(JournalDTO)
+        case advice(AdviceDTO)
+        case snapshot(HealthSnapshotDTO)
+        case workout(WorkoutDTO)
+        case deletion(SyncDeletion)
+
+        /// 单条记录的 UTF-8 字节数：直接用生产编码器测量，
+        /// 避免「预算估算」与「实际请求体」两套口径互相漂移。
+        func encodedByteCount() throws -> Int {
+            switch self {
+            case .meal(let dto, _): return try CloudJSON.encode(dto).count
+            case .weight(let dto): return try CloudJSON.encode(dto).count
+            case .journal(let dto): return try CloudJSON.encode(dto).count
+            case .advice(let dto): return try CloudJSON.encode(dto).count
+            case .snapshot(let dto): return try CloudJSON.encode(dto).count
+            case .workout(let dto): return try CloudJSON.encode(dto).count
+            case .deletion(let deletion): return try CloudJSON.encode(deletion).count
+            }
+        }
+
+        func append(to changes: inout SyncChanges, meals: inout [Meal]) {
+            switch self {
+            case .meal(let dto, let meal):
+                changes.meals.append(dto)
+                meals.append(meal)
+            case .weight(let dto):
+                changes.weights.append(dto)
+            case .journal(let dto):
+                changes.journals.append(dto)
+            case .advice(let dto):
+                changes.advices.append(dto)
+            case .snapshot(let dto):
+                changes.healthSnapshots.append(dto)
+            case .workout(let dto):
+                changes.workouts.append(dto)
+            case .deletion(let deletion):
+                changes.deletions.append(deletion)
+            }
+        }
+    }
+
+    /// 把 outbox 行映射为 DTO 并按 UTF-8 字节预算组批。
+    ///
+    /// - 条数上限由调用方的 `nextBatch(limit:)` 保证（≤100）
+    /// - 字节预算默认 4MB（服务端 5MB 上限留 1MB 余量）；装不下的行留在队列里下一批再发，
+    ///   既不标记完成也不标记失败
+    /// - 单条记录本身超过预算时记入 `oversizedRows`：由调用方挂起并提示，不静默丢弃
+    /// - 同 `(entityType, entityID)` 只保留一行，故无需去重
+    func buildBatch(
+        rows: [CloudOutbox],
+        byteBudget: Int = CloudSyncCoordinator.batchByteBudget
+    ) throws -> Batch {
         var changes = SyncChanges()
         var meals: [Meal] = []
+        var sent: [UUID] = []
+        var discarded: [UUID] = []
+        var oversized: [OversizedRow] = []
+
+        let overhead = min(Self.batchEnvelopeOverhead, byteBudget)
+        let recordLimit = byteBudget - overhead
+        // envelope / 数组分隔符的固定开销先扣掉
+        var usedBytes = overhead
+        var budgetExhausted = false
 
         for row in rows {
-            guard let type = row.type else { continue }
-            if row.op == .delete {
-                changes.deletions.append(deletion(for: row, type: type))
+            // 预算已满：后续行保持原样，下一批再组
+            if budgetExhausted { break }
+
+            guard let type = row.type else {
+                discarded.append(row.id)
                 continue
             }
 
-            switch type {
-            case .meal:
-                if let id = UUID(uuidString: row.entityID), let meal = try fetchMeal(id: id) {
-                    changes.meals.append(
-                        MealDTO(meal: meal, clientUpdatedAt: row.enqueuedAt, calendar: calendar)
-                    )
-                    meals.append(meal)
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
-            case .weight:
-                if let id = UUID(uuidString: row.entityID), let record = try fetchWeight(id: id) {
-                    changes.weights.append(
-                        WeightDTO(record: record, clientUpdatedAt: row.enqueuedAt)
-                    )
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
-            case .journal:
-                if let id = UUID(uuidString: row.entityID), let journal = try fetchJournal(id: id) {
-                    changes.journals.append(
-                        JournalDTO(journal: journal, clientUpdatedAt: row.enqueuedAt, calendar: calendar)
-                    )
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
-            case .advice:
-                if let id = UUID(uuidString: row.entityID), let advice = try fetchAdvice(id: id) {
-                    changes.advices.append(
-                        AdviceDTO(advice: advice, clientUpdatedAt: row.enqueuedAt, calendar: calendar)
-                    )
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
-            case .healthSnapshot:
-                if let id = UUID(uuidString: row.entityID), let snapshot = try fetchSnapshot(id: id) {
-                    changes.healthSnapshots.append(
-                        HealthSnapshotDTO(
-                            snapshot: snapshot, clientUpdatedAt: row.enqueuedAt, calendar: calendar
-                        )
-                    )
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
-            case .workout:
-                if let workout = try fetchWorkout(uuid: row.entityID) {
-                    changes.workouts.append(WorkoutDTO(workout: workout))
-                } else {
-                    changes.deletions.append(deletion(for: row, type: type))
-                }
+            let element = try batchElement(for: row, type: type)
+            let bytes = try element.encodedByteCount()
+
+            if bytes > recordLimit {
+                // 单条就超过整批预算：这一行永远发不出去，单独挂起
+                oversized.append(
+                    OversizedRow(id: row.id, entityType: type.rawValue, bytes: bytes)
+                )
+                continue
             }
+            if usedBytes + bytes > byteBudget {
+                budgetExhausted = true
+                break
+            }
+
+            element.append(to: &changes, meals: &meals)
+            usedBytes += bytes
+            sent.append(row.id)
         }
-        return Batch(changes: changes, meals: meals)
+
+        return Batch(
+            changes: changes,
+            meals: meals,
+            sentRowIDs: sent,
+            discardedRowIDs: discarded,
+            oversizedRows: oversized
+        )
+    }
+
+    /// 单行 → 组批元素。业务对象已不存在时退化为删除墓碑（与旧实现一致）。
+    private func batchElement(
+        for row: CloudOutbox, type: CloudEntityType
+    ) throws -> BatchElement {
+        if row.op == .delete {
+            return .deletion(deletion(for: row, type: type))
+        }
+
+        switch type {
+        case .meal:
+            if let id = UUID(uuidString: row.entityID), let meal = try fetchMeal(id: id) {
+                return .meal(
+                    MealDTO(meal: meal, clientUpdatedAt: row.enqueuedAt, calendar: calendar), meal
+                )
+            }
+            return .deletion(deletion(for: row, type: type))
+        case .weight:
+            if let id = UUID(uuidString: row.entityID), let record = try fetchWeight(id: id) {
+                return .weight(WeightDTO(record: record, clientUpdatedAt: row.enqueuedAt))
+            }
+            return .deletion(deletion(for: row, type: type))
+        case .journal:
+            if let id = UUID(uuidString: row.entityID), let journal = try fetchJournal(id: id) {
+                return .journal(
+                    JournalDTO(
+                        journal: journal, clientUpdatedAt: row.enqueuedAt, calendar: calendar
+                    )
+                )
+            }
+            return .deletion(deletion(for: row, type: type))
+        case .advice:
+            if let id = UUID(uuidString: row.entityID), let advice = try fetchAdvice(id: id) {
+                return .advice(
+                    AdviceDTO(advice: advice, clientUpdatedAt: row.enqueuedAt, calendar: calendar)
+                )
+            }
+            return .deletion(deletion(for: row, type: type))
+        case .healthSnapshot:
+            if let id = UUID(uuidString: row.entityID), let snapshot = try fetchSnapshot(id: id) {
+                return .snapshot(
+                    HealthSnapshotDTO(
+                        snapshot: snapshot, clientUpdatedAt: row.enqueuedAt, calendar: calendar
+                    )
+                )
+            }
+            return .deletion(deletion(for: row, type: type))
+        case .workout:
+            if let workout = try fetchWorkout(uuid: row.entityID) {
+                return .workout(WorkoutDTO(workout: workout))
+            }
+            return .deletion(deletion(for: row, type: type))
+        }
     }
 
     private func deletion(for row: CloudOutbox, type: CloudEntityType) -> SyncDeletion {
@@ -307,27 +479,38 @@ final class CloudSyncCoordinator {
 
     // MARK: - 照片上传（Sprint 1 预留）
 
-    /// 逐张上传照片：单张失败只记录状态，不回滚已成功的批次。
-    /// 超过 5MB / 空照片按 R18 跳过并记录原因。
-    /// - Returns: 最后一条照片错误文案（无错误为 nil），由调用方在状态收尾后写入，
-    ///   避免 `finishUpload` 清除批次成功状态时把照片错误一并抹掉。
-    private func uploadPhotos(for meals: [Meal]) async -> String? {
-        var lastError: String?
+    /// 照片上传结果：
+    /// - `notice`：不阻断批次的提示（空照片 / 超限 / 单张网络失败），成功后写进状态
+    /// - `failure`：必须阻断批次的失败（目前只有 `photoIntegrityMismatch`）：
+    ///   此时不能删餐食行，否则照片永久补不上
+    private struct PhotoUploadOutcome {
+        var notice: String?
+        var failure: Error?
+    }
+
+    /// 逐张上传照片：体积/空照片按 R18 跳过并记录原因；
+    /// 摘要不一致（服务端内容与本地不同）会中断并回传给调用方，按不可重试处理。
+    private func uploadPhotos(for meals: [Meal]) async -> PhotoUploadOutcome {
+        var lastNotice: String?
         for meal in meals {
             for (index, data) in meal.allPhotos.enumerated() {
                 let validation = CloudPhotoPolicy.validate(data)
                 guard validation.isOK else {
-                    lastError = validation.errorMessage ?? "照片校验失败，已跳过"
+                    lastNotice = validation.errorMessage ?? "照片校验失败，已跳过"
                     continue
                 }
                 do {
                     try await client.uploadPhoto(mealID: meal.id, index: index, data: data)
+                } catch let error as CloudAPIError
+                    where error.code == .photoIntegrityMismatch
+                {
+                    return PhotoUploadOutcome(notice: lastNotice, failure: error)
                 } catch {
-                    lastError = "照片上传失败：\(Self.errorMessage(error))"
+                    lastNotice = "照片上传失败：\(Self.errorMessage(error))"
                 }
             }
         }
-        return lastError
+        return PhotoUploadOutcome(notice: lastNotice, failure: nil)
     }
 
     // MARK: - 读取辅助
@@ -396,5 +579,77 @@ final class CloudSyncCoordinator {
             return CloudAPIClient.mapURLError(urlError).message
         }
         return fallbackErrorMessage
+    }
+
+    /// 该错误是否值得自动重试（退避）。
+    /// 未知错误按可重试处理：宁可退避重试，也不把本地数据永久挂起。
+    nonisolated static func isRetryable(_ error: Error) -> Bool {
+        if let apiError = error as? CloudAPIError { return apiError.isRetryable }
+        if let urlError = error as? URLError {
+            return CloudAPIClient.mapURLError(urlError).isRetryable
+        }
+        return true
+    }
+
+    /// 失败文案：可重试错误保持原始可读描述；
+    /// 不可重试错误追加「需处理」指引，让设置页能区分「稍后会好」与「要人去操作」。
+    nonisolated static func failureMessage(for error: Error) -> String {
+        let base = errorMessage(error)
+        guard !isRetryable(error) else { return base }
+        return "\(base)（需处理：\(handlingHint(for: error))，已暂停自动重试）"
+    }
+
+    /// 不可重试错误的人工处理指引（按服务端错误码分类，不含任何凭据/正文）
+    nonisolated static func handlingHint(for error: Error) -> String {
+        let code: CloudAPIErrorCode? = if let apiError = error as? CloudAPIError {
+            apiError.code
+        } else if let urlError = error as? URLError {
+            CloudAPIClient.mapURLError(urlError).code
+        } else {
+            nil
+        }
+
+        switch code {
+        case .unauthorized, .forbidden:
+            return "设备 key 可能已被撤销，请在设置页重新注册设备"
+        case .payloadTooLarge:
+            return "数据超出服务端上限，请减少单批数据"
+        case .unsupportedMediaType:
+            return "服务端不接受该内容类型"
+        case .validationFailed:
+            return "请求未通过服务端校验，需要修正数据"
+        case .badRequest:
+            return "请求格式不被服务端接受"
+        case .notFound:
+            return "目标资源在服务端不存在"
+        case .photoIntegrityMismatch:
+            return "照片摘要校验失败，请重新生成或删除该照片"
+        case .notConfigured:
+            return "云同步尚未配置，请先注册设备"
+        case .decoding:
+            return "响应无法解析，请检查客户端与服务端版本"
+        default:
+            return "需要人工处理后才能继续"
+        }
+    }
+
+    /// 云端 `skipped`/`conflicts` 的可读状态（含拒绝条数与最近一次时间）。
+    /// 全成功（skipped+conflicts==0）时不会调用本方法。
+    nonisolated static func rejectionMessage(_ response: SyncPushResponse) -> String {
+        let rejected = response.skipped + response.conflicts
+        let detail = "冲突 \(response.conflicts) 条、跳过 \(response.skipped) 条"
+        let stamp = response.serverTime.formatted(date: .abbreviated, time: .standard)
+        if response.accepted.total == 0 {
+            return "云端拒绝了本批全部 \(rejected) 条变更（\(detail)），"
+                + "已保留待重试，最近一次：\(stamp)"
+        }
+        return "云端拒绝了 \(rejected) 条变更（\(detail)），已保留待重试，最近一次：\(stamp)"
+    }
+
+    /// 单条超预算的可读状态（不静默丢弃）
+    nonisolated static func oversizedMessage(_ rows: [OversizedRow]) -> String {
+        let largest = rows.map(\.bytes).max() ?? 0
+        return "单条数据过大，无法上传：\(rows.count) 条超过 \(batchByteBudget) 字节预算"
+            + "（最大 \(largest) 字节），已暂停自动重试"
     }
 }

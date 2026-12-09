@@ -13,6 +13,23 @@ final class CloudOutboxStore {
     nonisolated static let backoffSteps: [TimeInterval] = [60, 300, 900, 3600]
     /// 退避上限
     nonisolated static let maxBackoff: TimeInterval = 6 * 3600
+    /// 「停止自动重试」的 `nextAttemptAt` 取值。
+    ///
+    /// 用于不可重试的失败（403 key 被撤销 / 413 体积超限 / 422 校验失败 / 照片摘要不一致）：
+    /// 行仍留在队列（`pendingCount` 可见、`lastError` 可读），但 `nextBatch` 的
+    /// `nextAttemptAt <= now` 永不成真，等价于挂起等人工处理。
+    /// 刻意复用既有字段与既有模型：**不新增 SwiftData 属性**，避免触发迁移。
+    nonisolated static let suspendedRetryDate = Date.distantFuture
+
+    /// 该行是否已挂起（停止自动重试）
+    nonisolated static func isSuspended(_ row: CloudOutbox) -> Bool {
+        isSuspended(nextAttemptAt: row.nextAttemptAt)
+    }
+
+    nonisolated static func isSuspended(nextAttemptAt: Date?) -> Bool {
+        guard let nextAttemptAt else { return false }
+        return nextAttemptAt >= suspendedRetryDate
+    }
 
     init(context: ModelContext) {
         self.context = context

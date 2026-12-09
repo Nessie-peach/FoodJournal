@@ -189,6 +189,24 @@ struct PhotoDTO: Codable, Equatable, Sendable {
     var sha256: String
 }
 
+/// `PUT /v1/meals/{id}/photos/{index}` 的 200 响应体。
+///
+/// 服务端回显它实际落库的元数据：客户端据此核对「传上去的字节」与「服务端记下的内容」
+/// 是否同一份（`sha256` / `sizeBytes`），避免照片在传输或压缩链路里被悄悄改写。
+struct CloudPhotoUploadResponse: Codable, Equatable, Sendable {
+    var mealId: String
+    var index: Int
+    var contentType: String
+    var sizeBytes: Int
+    /// SHA-256 十六进制小写（与服务端 `sha256Hex` 同格式）
+    var sha256: String
+
+    /// 错误文案里只展示摘要前缀：足够定位，又不把整段摘要塞进状态条
+    static func shortDigest(_ hex: String) -> String {
+        hex.count <= 12 ? hex : "\(hex.prefix(12))…"
+    }
+}
+
 /// 一餐：`occurredAt` 保留真实时刻，`businessDay` 表达 04:00 分界归属
 struct MealDTO: Codable, Equatable, Sendable {
     var id: UUID
@@ -692,6 +710,33 @@ struct DeviceRegistration: Codable, Equatable, Sendable {
     var apiKey: String
     /// 展示用前缀（如 `fjdev_ab12…`）
     var apiKeyPrefix: String
+    /// 服务端 201 明确返回的权限范围（设备固定为 `sync:write` / `read:self` 等）。
+    /// 旧实现缺失该字段时按空数组解码，保持向后兼容；空数组表示「服务端未告知」，
+    /// 客户端不据此收紧任何本地行为。
+    var scopes: [String] = []
+}
+
+extension DeviceRegistration {
+    private enum CodingKeys: String, CodingKey {
+        case deviceId
+        case accountId
+        case apiKey
+        case apiKeyPrefix
+        case scopes
+    }
+
+    /// 自定义解码只为给 `scopes` 一个「缺失 → 空数组」的默认值：
+    /// Swift 自动合成的 `Decodable` 不会使用属性默认值，缺字段会直接抛错。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            deviceId: try container.decode(String.self, forKey: .deviceId),
+            accountId: try container.decode(String.self, forKey: .accountId),
+            apiKey: try container.decode(String.self, forKey: .apiKey),
+            apiKeyPrefix: try container.decode(String.self, forKey: .apiKeyPrefix),
+            scopes: try container.decodeIfPresent([String].self, forKey: .scopes) ?? []
+        )
+    }
 }
 
 struct CloudHealth: Codable, Equatable, Sendable {
@@ -721,11 +766,14 @@ struct CloudErrorBody: Codable, Equatable, Sendable {
 }
 
 enum CloudAPIErrorCode: String, Codable, Equatable, Sendable {
+    case badRequest
     case unauthorized
     case forbidden
     case notFound
     case conflict
+    case unsupportedMediaType
     case payloadTooLarge
+    case validationFailed
     case rateLimited
     case server
     case timeout
@@ -733,15 +781,20 @@ enum CloudAPIErrorCode: String, Codable, Equatable, Sendable {
     case decoding
     case invalidURL
     case notConfigured
+    case photoIntegrityMismatch
+    case pushRejected
     case unknown
 
     var displayName: String {
         switch self {
+        case .badRequest: return "请求格式错误"
         case .unauthorized: return "未授权"
         case .forbidden: return "无权限"
         case .notFound: return "未找到"
         case .conflict: return "冲突"
+        case .unsupportedMediaType: return "内容类型不支持"
         case .payloadTooLarge: return "请求过大"
+        case .validationFailed: return "校验失败"
         case .rateLimited: return "请求过于频繁"
         case .server: return "服务端错误"
         case .timeout: return "请求超时"
@@ -749,6 +802,8 @@ enum CloudAPIErrorCode: String, Codable, Equatable, Sendable {
         case .decoding: return "响应解析失败"
         case .invalidURL: return "端点地址无效"
         case .notConfigured: return "云同步未配置"
+        case .photoIntegrityMismatch: return "照片摘要不一致"
+        case .pushRejected: return "云端拒绝接收"
         case .unknown: return "未知错误"
         }
     }
@@ -781,15 +836,36 @@ struct CloudAPIError: Error, Equatable, Sendable, LocalizedError {
         return "\(code.displayName)：\(message)"
     }
 
-    /// 状态码 → 错误码（客户端不重试，重试由 Coordinator 负责）
+    /// 失败后是否值得自动重试（退避重试）；由 `CloudSyncCoordinator` 据此决定写退避还是挂起。
+    ///
+    /// 可重试：网络中断 / 超时 / 5xx / 429 —— 条件可能自行恢复。
+    /// 不可重试：请求本身有问题（400/415/422）、凭据失效（401/403）、资源不存在（404）、
+    /// 体积超限（413）以及本地数据/契约问题（摘要不一致、解码失败）。
+    /// 这些重试只会无限重复同一个失败，必须在状态里要求人工处理。
+    var isRetryable: Bool {
+        switch code {
+        case .timeout, .network, .rateLimited, .server:
+            return true
+        case .badRequest, .unauthorized, .forbidden, .notFound, .conflict,
+             .unsupportedMediaType, .payloadTooLarge, .validationFailed,
+             .decoding, .invalidURL, .notConfigured, .photoIntegrityMismatch,
+             .pushRejected, .unknown:
+            return false
+        }
+    }
+
+    /// 状态码 → 错误码（客户端不重试，重试由 Coordinator 负责）。
+    /// 覆盖 `server/src/errors.ts` 实际会返回的全部状态码（400/401/403/404/409/413/415/422/429/5xx）。
     static func code(forStatusCode status: Int) -> CloudAPIErrorCode {
         switch status {
-        case 400: return .unknown
+        case 400: return .badRequest
         case 401: return .unauthorized
         case 403: return .forbidden
         case 404: return .notFound
         case 409: return .conflict
         case 413: return .payloadTooLarge
+        case 415: return .unsupportedMediaType
+        case 422: return .validationFailed
         case 429: return .rateLimited
         case 500...599: return .server
         default: return .unknown

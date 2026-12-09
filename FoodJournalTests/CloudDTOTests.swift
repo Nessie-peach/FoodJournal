@@ -402,15 +402,64 @@ final class CloudDTOTests: XCTestCase {
     // MARK: - 错误模型
 
     func testErrorMappingByStatusCode() {
+        XCTAssertEqual(CloudAPIError.code(forStatusCode: 400), .badRequest)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 401), .unauthorized)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 403), .forbidden)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 404), .notFound)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 409), .conflict)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 413), .payloadTooLarge)
+        XCTAssertEqual(CloudAPIError.code(forStatusCode: 415), .unsupportedMediaType)
+        XCTAssertEqual(CloudAPIError.code(forStatusCode: 422), .validationFailed)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 429), .rateLimited)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 500), .server)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 503), .server)
         XCTAssertEqual(CloudAPIError.code(forStatusCode: 418), .unknown)
+    }
+
+    /// E6：可重试 / 不可重试的分类必须与服务端语义一致
+    func testRetryabilityClassification() {
+        // 可重试：条件可能自行恢复
+        for code in [CloudAPIErrorCode.timeout, .network, .rateLimited, .server] {
+            XCTAssertTrue(CloudAPIError(code: code, message: "x").isRetryable, "\(code) 应可重试")
+        }
+        // 不可重试：请求本身/凭据/契约问题，重试只会重复同一个失败
+        let permanent: [CloudAPIErrorCode] = [
+            .badRequest, .unauthorized, .forbidden, .notFound, .conflict,
+            .unsupportedMediaType, .payloadTooLarge, .validationFailed,
+            .decoding, .invalidURL, .notConfigured, .photoIntegrityMismatch,
+            .pushRejected, .unknown,
+        ]
+        for code in permanent {
+            XCTAssertFalse(
+                CloudAPIError(code: code, message: "x").isRetryable, "\(code) 不应自动重试"
+            )
+        }
+    }
+
+    // MARK: - E5：注册响应 scopes
+
+    func testDeviceRegistrationDecodesScopes() throws {
+        let json = #"""
+        {"deviceId":"dev-1","accountId":"acct-1","apiKey":"fjdev_secret_value",
+         "apiKeyPrefix":"fjdev_secr…","scopes":["sync:write","read:self"]}
+        """#
+        let registration = try CloudJSON.decode(DeviceRegistration.self, from: Data(json.utf8))
+        XCTAssertEqual(registration.deviceId, "dev-1")
+        XCTAssertEqual(registration.scopes, ["sync:write", "read:self"])
+    }
+
+    func testDeviceRegistrationWithoutScopesDefaultsToEmpty() throws {
+        let json = #"""
+        {"deviceId":"dev-1","accountId":"acct-1","apiKey":"fjdev_secret_value",
+         "apiKeyPrefix":"fjdev_secr…"}
+        """#
+        let registration = try CloudJSON.decode(DeviceRegistration.self, from: Data(json.utf8))
+        XCTAssertEqual(registration.scopes, [], "旧服务端缺 scopes 时必须向后兼容")
+        // 编码往返保留空数组（不产生额外字段语义）
+        let round = try CloudJSON.decode(
+            DeviceRegistration.self, from: try CloudJSON.encode(registration)
+        )
+        XCTAssertEqual(round, registration)
     }
 
     func testHTTPErrorDecodesServerBodyWithoutLeakingSecrets() {

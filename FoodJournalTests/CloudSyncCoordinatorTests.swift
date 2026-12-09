@@ -445,6 +445,8 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
     private var storedHealthCalls = 0
     private var storedRegistrationCalls = 0
     private var storedHealth = CloudHealth(status: "ok", schemaVersion: 1, serverTime: .now)
+    private var storedPushResponse: SyncPushResponse?
+    private var storedPhotoResponse: CloudPhotoUploadResponse?
     private var storedMe: CloudMe?
     private var storedExport: CloudEnvelope<CloudExportData>?
     private var storedReadError: Error?
@@ -512,6 +514,20 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 设置 push 响应（E2：skipped/conflicts）；nil = 默认全成功响应
+    func setPushResponse(_ response: SyncPushResponse?) {
+        lock.lock()
+        storedPushResponse = response
+        lock.unlock()
+    }
+
+    /// 设置照片上传响应；nil = 用本地数据算出与之一致的响应
+    func setPhotoResponse(_ response: CloudPhotoUploadResponse?) {
+        lock.lock()
+        storedPhotoResponse = response
+        lock.unlock()
+    }
+
     func setMe(_ me: CloudMe?) {
         lock.lock()
         storedMe = me
@@ -555,22 +571,31 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
     }
 
     func push(_ request: SyncPushRequest) async throws -> SyncPushResponse {
-        let error = lock.withLock { () -> Error? in
+        let (error, response) = lock.withLock { () -> (Error?, SyncPushResponse?) in
             storedRequests.append(request)
-            return storedError
+            return (storedError, storedPushResponse)
         }
         if let error { throw error }
-        return SyncPushResponse(batchId: request.batchId)
+        return response ?? SyncPushResponse(batchId: request.batchId)
     }
 
-    func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws {
-        let error = lock.withLock { () -> Error? in
-            if storedError == nil {
-                storedPhotos.append(PhotoCall(mealID: mealID, index: index, byteCount: data.count))
-            }
-            return storedError
+    @discardableResult
+    func uploadPhoto(
+        mealID: UUID, index: Int, data: Data
+    ) async throws -> CloudPhotoUploadResponse {
+        let (error, response) = lock.withLock { () -> (Error?, CloudPhotoUploadResponse?) in
+            guard storedError == nil else { return (storedError, nil) }
+            storedPhotos.append(PhotoCall(mealID: mealID, index: index, byteCount: data.count))
+            return (nil, storedPhotoResponse)
         }
         if let error { throw error }
+        return response ?? CloudPhotoUploadResponse(
+            mealId: mealID.uuidString,
+            index: index,
+            contentType: CloudPhotoPolicy.contentType,
+            sizeBytes: data.count,
+            sha256: CloudDigest.sha256Hex(data)
+        )
     }
 
     // MARK: - 只读端点

@@ -15,7 +15,11 @@ protocol CloudAPIClientProtocol: Sendable {
     /// `POST /v1/sync/push`
     func push(_ request: SyncPushRequest) async throws -> SyncPushResponse
     /// `PUT /v1/meals/{id}/photos/{index}`
-    func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws
+    ///
+    /// 发送二进制 + `X-Content-SHA256`，并解析服务端回显的 `{mealId,index,contentType,sizeBytes,sha256}`；
+    /// 摘要或字节数不一致时抛 `CloudAPIError(code: .photoIntegrityMismatch)`（不可重试）。
+    @discardableResult
+    func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws -> CloudPhotoUploadResponse
 
     // MARK: - 只读端点（GET /v1/*；只返回模型，不做任何本地持久化）
 
@@ -152,7 +156,8 @@ struct CloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         return try await send(urlRequest, as: SyncPushResponse.self)
     }
 
-    func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws {
+    @discardableResult
+    func uploadPhoto(mealID: UUID, index: Int, data: Data) async throws -> CloudPhotoUploadResponse {
         // R18：上传前校验体积/空照片，超限直接失败并让调用方记录，不静默发送
         switch CloudPhotoPolicy.validate(data) {
         case .ok:
@@ -172,6 +177,9 @@ struct CloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
             throw CloudAPIError(code: .invalidURL, message: "照片序号无效")
         }
 
+        // 摘要在本机算一次：既作为请求头（服务端据此拒绝被改写的字节），也用于校验响应。
+        let digest = CloudDigest.sha256Hex(data)
+
         var request = try makeRequest(
             path: "v1/meals/\(mealID.uuidString)/photos/\(index)",
             method: "PUT",
@@ -179,7 +187,26 @@ struct CloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         )
         request.setValue(CloudPhotoPolicy.contentType, forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(deviceKey)", forHTTPHeaderField: "Authorization")
-        try await sendExpectingNoContent(request)
+        request.setValue(digest, forHTTPHeaderField: "X-Content-SHA256")
+
+        let response = try await send(request, as: CloudPhotoUploadResponse.self)
+
+        // 服务端把实际落库的摘要/字节数回显给客户端；不一致说明本次上传内容与本地不同，
+        // 不能当作成功（否则本地照片与云端内容悄悄分叉），且重试同一个字节也不会有不同结果。
+        guard response.sha256.caseInsensitiveCompare(digest) == .orderedSame else {
+            throw CloudAPIError(
+                code: .photoIntegrityMismatch,
+                message: "服务端摘要 \(CloudPhotoUploadResponse.shortDigest(response.sha256))"
+                    + " 与本地 \(CloudPhotoUploadResponse.shortDigest(digest)) 不一致"
+            )
+        }
+        guard response.sizeBytes == data.count else {
+            throw CloudAPIError(
+                code: .photoIntegrityMismatch,
+                message: "服务端记录 \(response.sizeBytes) 字节，本地 \(data.count) 字节"
+            )
+        }
+        return response
     }
 
     // MARK: - 只读端点（GET /v1/*）
@@ -347,17 +374,6 @@ struct CloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
                 message: "响应解析失败，请检查服务端版本",
                 requestId: requestID,
                 statusCode: http.statusCode
-            )
-        }
-    }
-
-    private func sendExpectingNoContent(_ request: URLRequest) async throws {
-        let (data, response) = try await perform(request)
-        let http = try httpResponse(response)
-        let requestID = http.value(forHTTPHeaderField: "X-Request-Id")
-        guard (200..<300).contains(http.statusCode) else {
-            throw CloudAPIError.http(
-                status: http.statusCode, body: data, requestId: requestID
             )
         }
     }

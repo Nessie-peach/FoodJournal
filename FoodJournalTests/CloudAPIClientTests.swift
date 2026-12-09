@@ -148,18 +148,32 @@ final class CloudAPIClientTests: XCTestCase {
 
     // MARK: - 照片
 
-    func testUploadPhotoSendsBinaryWithContentType() async throws {
+    func testUploadPhotoSendsBinaryWithContentTypeAndDigest() async throws {
         let mealID = UUID()
         let payload = Data(repeating: 0xAB, count: 128)
+        let digest = CloudDigest.sha256Hex(payload)
         StubURLProtocol.setHandler { request in
             XCTAssertEqual(request.httpMethod, "PUT")
             XCTAssertEqual(request.url?.path, "/v1/meals/\(mealID.uuidString)/photos/0")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "image/jpeg")
+            XCTAssertEqual(
+                request.value(forHTTPHeaderField: "X-Content-SHA256"), digest,
+                "上传必须发送 32 字节 hex 小写摘要"
+            )
             XCTAssertEqual(request.bodyData, payload)
-            return .init(status: 204, body: Data())
+            let body = CloudPhotoUploadResponse(
+                mealId: mealID.uuidString, index: 0,
+                contentType: CloudPhotoPolicy.contentType,
+                sizeBytes: payload.count, sha256: digest
+            )
+            return .init(status: 200, body: try CloudJSON.encode(body))
         }
 
-        try await makeClient().uploadPhoto(mealID: mealID, index: 0, data: payload)
+        let response = try await makeClient().uploadPhoto(
+            mealID: mealID, index: 0, data: payload
+        )
+        XCTAssertEqual(response.sha256, digest, "必须解析并保留服务端回显的摘要")
+        XCTAssertEqual(response.sizeBytes, payload.count)
     }
 
     func testUploadPhotoRejectsEmptyAndOversizeWithoutRequest() async {
@@ -590,11 +604,14 @@ final class CloudAPIClientTests: XCTestCase {
 
     func testHTTPStatusCodesMapToContractErrors() async {
         let statuses: [(Int, CloudAPIErrorCode)] = [
+            (400, .badRequest),
             (401, .unauthorized),
             (403, .forbidden),
             (404, .notFound),
             (409, .conflict),
             (413, .payloadTooLarge),
+            (415, .unsupportedMediaType),
+            (422, .validationFailed),
             (429, .rateLimited),
             (500, .server),
             (503, .server),
