@@ -11,6 +11,9 @@ final class CloudSyncCoordinatorTests: XCTestCase {
     private var status: CloudSyncStatusStore!
     private var client: MockCloudAPIClient!
     private var coordinator: CloudSyncCoordinator!
+    /// 每条测试独立的 UserDefaults suite：照片开关等偏好不污染 App 域
+    private var defaults: UserDefaults!
+    private var suiteName: String!
 
     override func setUp() async throws {
         container = try TestSupport.makeContainer()
@@ -18,18 +21,23 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         outbox = CloudOutboxStore(context: context)
         status = CloudSyncStatusStore()
         client = MockCloudAPIClient()
+        suiteName = "cloud-coordinator-test-\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)
         coordinator = CloudSyncCoordinator(
-            context: context, client: client, status: status, outbox: outbox
+            context: context, client: client, status: status, outbox: outbox, defaults: defaults
         )
     }
 
     override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
         coordinator = nil
         client = nil
         status = nil
         outbox = nil
         context = nil
         container = nil
+        defaults = nil
+        suiteName = nil
     }
 
     // MARK: - 辅助
@@ -334,19 +342,40 @@ final class CloudSyncCoordinatorTests: XCTestCase {
 
     // MARK: - 照片开关
 
+    func testPhotoUploadPreferenceDefaultsOffAndPersistsThroughConfig() {
+        // 未写入任何键时默认关闭
+        XCTAssertFalse(
+            CloudAPIConfig.isPhotoUploadEnabled(in: defaults),
+            "照片上传开关默认必须关闭（额外存储成本 + 隐私）"
+        )
+        XCTAssertFalse(CloudAPIConfig.load(from: defaults).photoUploadEnabled)
+
+        var config = CloudAPIConfig.load(from: defaults)
+        config.photoUploadEnabled = true
+        config.saveNonSensitive(to: defaults)
+        XCTAssertTrue(CloudAPIConfig.isPhotoUploadEnabled(in: defaults))
+        XCTAssertTrue(CloudAPIConfig.load(from: defaults).photoUploadEnabled)
+
+        config.photoUploadEnabled = false
+        config.saveNonSensitive(to: defaults)
+        XCTAssertFalse(CloudAPIConfig.isPhotoUploadEnabled(in: defaults))
+    }
+
     func testPhotosAreNotUploadedByDefault() async throws {
+        XCTAssertFalse(CloudAPIConfig.isPhotoUploadEnabled(in: defaults))
         let meal = makeMeal(photoData: Data("jpg".utf8), additionalPhotos: [Data("jpg2".utf8)])
         try insertMealViaRepository(meal)
 
         _ = try await coordinator.uploadPending()
 
-        XCTAssertTrue(client.photoCalls.isEmpty, "Sprint 1 默认只传照片元数据")
+        XCTAssertTrue(client.photoCalls.isEmpty, "默认关闭时不得调用 PUT 照片")
         let photos = try XCTUnwrap(client.pushRequests.first?.changes.meals.first?.photos)
         XCTAssertEqual(photos.map(\.index), [0, 1], "元数据仍随餐食上传")
+        XCTAssertEqual(try outbox.pendingCount(), 0, "照片从不如队：不应留下照片任务行")
     }
 
     func testPhotoUploadEnabledUploadsEveryPhoto() async throws {
-        coordinator.photoUploadEnabled = true
+        defaults.set(true, forKey: CloudAPIConfig.StorageKey.photoUploadEnabled)
         let meal = makeMeal(photoData: Data("jpg".utf8), additionalPhotos: [Data("jpg2".utf8)])
         try insertMealViaRepository(meal)
 
@@ -355,6 +384,28 @@ final class CloudSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(client.photoCalls.count, 2)
         XCTAssertEqual(client.photoCalls.map(\.index), [0, 1])
         XCTAssertEqual(client.photoCalls.first?.mealID, meal.id)
+        XCTAssertEqual(try outbox.pendingCount(), 0, "照片上传不产生额外 outbox 行")
+    }
+
+    /// 开关按批次读取：同一个协调器实例，改设置后下一次上传即生效（无需重启）
+    func testPhotoSwitchTakesEffectOnNextBatchWithoutRecreatingCoordinator() async throws {
+        let first = makeMeal(name: "关", photoData: Data("jpg".utf8))
+        try insertMealViaRepository(first)
+        _ = try await coordinator.uploadPending()
+        XCTAssertTrue(client.photoCalls.isEmpty, "默认关闭时不上传")
+
+        defaults.set(true, forKey: CloudAPIConfig.StorageKey.photoUploadEnabled)
+        let second = makeMeal(name: "开", photoData: Data("jpg".utf8))
+        try insertMealViaRepository(second)
+        _ = try await coordinator.uploadPending()
+        XCTAssertEqual(client.photoCalls.count, 1, "打开后下一批立即上传")
+        XCTAssertEqual(client.photoCalls.first?.mealID, second.id)
+
+        defaults.set(false, forKey: CloudAPIConfig.StorageKey.photoUploadEnabled)
+        let third = makeMeal(name: "再关", photoData: Data("jpg".utf8))
+        try insertMealViaRepository(third)
+        _ = try await coordinator.uploadPending()
+        XCTAssertEqual(client.photoCalls.count, 1, "关闭后不再上传照片")
     }
 
     // MARK: - 错误脱敏
@@ -393,6 +444,19 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
     private var storedPhotos: [PhotoCall] = []
     private var storedHealthCalls = 0
     private var storedRegistrationCalls = 0
+    private var storedHealth = CloudHealth(status: "ok", schemaVersion: 1, serverTime: .now)
+    private var storedMe: CloudMe?
+    private var storedExport: CloudEnvelope<CloudExportData>?
+    private var storedReadError: Error?
+    private var storedMeCalls = 0
+    private var storedExportCalls = 0
+    private var storedExportArguments: [ExportArguments] = []
+
+    /// `fetchExport` 的入参记录（用于断言只读查询标志）
+    struct ExportArguments: Equatable {
+        var includeDeleted: Bool
+        var includePhotos: Bool
+    }
 
     var pushRequests: [SyncPushRequest] {
         lock.lock()
@@ -418,19 +482,62 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
         return storedRegistrationCalls
     }
 
+    var meCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedMeCalls
+    }
+
+    var exportCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedExportCalls
+    }
+
+    var exportArguments: [ExportArguments] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedExportArguments
+    }
+
     func setError(_ error: Error?) {
         lock.lock()
         storedError = error
         lock.unlock()
     }
 
+    func setHealth(_ health: CloudHealth) {
+        lock.lock()
+        storedHealth = health
+        lock.unlock()
+    }
+
+    func setMe(_ me: CloudMe?) {
+        lock.lock()
+        storedMe = me
+        lock.unlock()
+    }
+
+    func setExport(_ export: CloudEnvelope<CloudExportData>?) {
+        lock.lock()
+        storedExport = export
+        lock.unlock()
+    }
+
+    /// 只读端点专用错误（不影响 push / health 的行为）
+    func setReadError(_ error: Error?) {
+        lock.lock()
+        storedReadError = error
+        lock.unlock()
+    }
+
     func health() async throws -> CloudHealth {
-        let error = lock.withLock { () -> Error? in
+        let result = lock.withLock { () -> Result<CloudHealth, Error> in
             storedHealthCalls += 1
-            return storedError
+            if let storedError { return .failure(storedError) }
+            return .success(storedHealth)
         }
-        if let error { throw error }
-        return CloudHealth(status: "ok", schemaVersion: 1, serverTime: .now)
+        return try result.get()
     }
 
     func registerDevice(
@@ -468,14 +575,26 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
 
     // MARK: - 只读端点
 
-    // 协调器测试只覆盖 push / health / register / 照片上传，读取端点不在本 Mock 的职责内。
-    // 这里选择 fatalError 而不是返回伪造的空 envelope：一旦有测试误用读取端点，
-    // 会立即以明确消息失败，而不是拿到「看起来正常但内容是假」的数据。
+    // 协调器测试只覆盖 push / health / register / 照片上传；概览测试复用本 Mock。
+    // 未使用的列表/详情端点选择 fatalError 而不是返回伪造的空 envelope：
+    // 一旦有测试误用，会立即以明确消息失败，而不是拿到「看起来正常但内容是假」的数据。
     private func unimplementedRead(_ name: String) -> Never {
-        fatalError("MockCloudAPIClient 未实现只读端点 \(name)：协调器测试不应调用读取能力")
+        fatalError("MockCloudAPIClient 未实现只读端点 \(name)：当前测试不应调用该能力")
     }
 
-    func fetchMe() async throws -> CloudMe { unimplementedRead("fetchMe") }
+    func fetchMe() async throws -> CloudMe {
+        let result = lock.withLock { () -> Result<CloudMe, Error> in
+            storedMeCalls += 1
+            if let storedReadError { return .failure(storedReadError) }
+            guard let storedMe else {
+                return .failure(
+                    CloudAPIError(code: .notConfigured, message: "mock 未设置 fetchMe 响应")
+                )
+            }
+            return .success(storedMe)
+        }
+        return try result.get()
+    }
 
     func fetchMeals(_ query: CloudListQuery) async throws -> CloudListEnvelope<CloudMeal> {
         unimplementedRead("fetchMeals")
@@ -510,7 +629,20 @@ final class MockCloudAPIClient: CloudAPIClientProtocol, @unchecked Sendable {
     func fetchExport(
         includeDeleted: Bool, includePhotos: Bool
     ) async throws -> CloudEnvelope<CloudExportData> {
-        unimplementedRead("fetchExport")
+        let result = lock.withLock { () -> Result<CloudEnvelope<CloudExportData>, Error> in
+            storedExportCalls += 1
+            storedExportArguments.append(
+                ExportArguments(includeDeleted: includeDeleted, includePhotos: includePhotos)
+            )
+            if let storedReadError { return .failure(storedReadError) }
+            guard let storedExport else {
+                return .failure(
+                    CloudAPIError(code: .notConfigured, message: "mock 未设置 fetchExport 响应")
+                )
+            }
+            return .success(storedExport)
+        }
+        return try result.get()
     }
 }
 

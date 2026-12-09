@@ -4,7 +4,7 @@ import Foundation
 ///
 /// 敏感信息分两处存放：
 /// - `deviceKey` / `registrationToken` 只进 Keychain；
-/// - `enabled` / `endpoint` / `deviceId` / 上次上传时间进 `UserDefaults`（`@AppStorage` 同键）。
+/// - `enabled` / `endpoint` / `photoUploadEnabled` / `deviceId` / 上次上传时间进 `UserDefaults`（`@AppStorage` 同键）。
 ///
 /// 任何凭据都不得写入 `UserDefaults`、源码、测试快照或日志；展示只允许前缀。
 struct CloudAPIConfig: Equatable, Sendable {
@@ -16,6 +16,11 @@ struct CloudAPIConfig: Equatable, Sendable {
     var registrationToken: String?
     /// 云同步总开关（默认关；不自动上传）
     var enabled: Bool
+    /// 餐食照片二进制上传开关（默认关：额外占用云端存储，且涉及隐私）
+    ///
+    /// 与 `enabled` 同属「非敏感配置」，存 `UserDefaults`。协调器**每个上传批次开始时**
+    /// 通过 `isPhotoUploadEnabled(in:)` 重新读取，改开关后下一次上传即生效，无需重启。
+    var photoUploadEnabled: Bool
 
     // MARK: - 常量与存储 key
 
@@ -31,6 +36,8 @@ struct CloudAPIConfig: Equatable, Sendable {
         static let deviceId = "cloud.deviceId"
         static let lastUploadAt = "cloud.lastUploadAt"
         static let lastFullUploadAt = "cloud.lastFullUploadAt"
+        /// 照片二进制上传开关（默认 `false`；未写入时读取为 false）
+        static let photoUploadEnabled = "cloud.photoUploadEnabled"
     }
 
     /// 设备 key 的 Keychain 条目（service 固定，account 区分用途）
@@ -65,12 +72,14 @@ struct CloudAPIConfig: Equatable, Sendable {
         baseURL: URL = CloudAPIConfig.defaultBaseURL,
         deviceKey: String? = nil,
         registrationToken: String? = nil,
-        enabled: Bool = false
+        enabled: Bool = false,
+        photoUploadEnabled: Bool = false
     ) {
         self.baseURL = baseURL
         self.deviceKey = deviceKey
         self.registrationToken = registrationToken
         self.enabled = enabled
+        self.photoUploadEnabled = photoUploadEnabled
     }
 
     /// 从 `UserDefaults` + Keychain 读取；端点非法时回落到占位地址，避免 UI 崩溃
@@ -81,14 +90,24 @@ struct CloudAPIConfig: Equatable, Sendable {
             baseURL: baseURL,
             deviceKey: deviceKeyKeychain.load(),
             registrationToken: registrationTokenKeychain.load(),
-            enabled: defaults.bool(forKey: StorageKey.enabled)
+            enabled: defaults.bool(forKey: StorageKey.enabled),
+            photoUploadEnabled: isPhotoUploadEnabled(in: defaults)
         )
+    }
+
+    /// 照片上传开关的读取接口（默认关）。
+    ///
+    /// 只读 `UserDefaults`、不碰 Keychain：协调器在每个上传批次开始时调用，
+    /// 保证设置页改动在下一次上传即生效（不在协调器初始化时缓存）。
+    static func isPhotoUploadEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: StorageKey.photoUploadEnabled)
     }
 
     /// 只把非敏感配置写入 `UserDefaults`；凭据必须走 Keychain
     func saveNonSensitive(to defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: StorageKey.enabled)
         defaults.set(baseURL.absoluteString, forKey: StorageKey.endpoint)
+        defaults.set(photoUploadEnabled, forKey: StorageKey.photoUploadEnabled)
     }
 
     /// 保存设备 key（注册成功回调里调用）

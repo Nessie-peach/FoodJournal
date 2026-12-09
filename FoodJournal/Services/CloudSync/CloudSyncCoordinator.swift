@@ -43,22 +43,23 @@ final class CloudSyncCoordinator {
     private let status: CloudSyncStatusStore
     private let outbox: any CloudOutboxStoreProtocol
     private let calendar: Calendar
-
-    /// 是否在 push 成功后上传照片二进制（Sprint 1 默认关；服务端就绪后打开）
-    var photoUploadEnabled = false
+    /// 非敏感配置来源（读取照片上传开关的持久化值）
+    private let defaults: UserDefaults
 
     init(
         context: ModelContext,
         client: any CloudAPIClientProtocol,
         status: CloudSyncStatusStore = CloudSyncStatusStore(),
         outbox: (any CloudOutboxStoreProtocol)? = nil,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        defaults: UserDefaults = .standard
     ) {
         self.context = context
         self.client = client
         self.status = status
         self.outbox = outbox ?? CloudOutboxStore(context: context)
         self.calendar = calendar
+        self.defaults = defaults
     }
 
     // MARK: - 首次全量入队
@@ -131,6 +132,10 @@ final class CloudSyncCoordinator {
     @discardableResult
     func uploadPending(limit: Int = CloudSyncCoordinator.batchLimit, now: Date = .now) async throws -> Int {
         status.beginUpload()
+
+        // 照片开关按「批次」读取，不在 init 时缓存：设置页改完，下一次上传即生效。
+        // 关闭时既不调用 uploadPhoto，也不产生任何照片相关的 outbox 行（照片从不可入队）。
+        let photoUploadEnabled = CloudAPIConfig.isPhotoUploadEnabled(in: defaults)
 
         // 成功收尾所需信息；保持 nil 表示本次上传没有成功完成
         var success: (batchID: UUID?, uploaded: Int, at: Date)?
