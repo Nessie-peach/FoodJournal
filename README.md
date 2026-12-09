@@ -148,7 +148,7 @@ xcodebuild -project FoodJournal.xcodeproj -scheme FoodJournal \
   OTHER_SWIFT_FLAGS='-Xfrontend -disable-sandbox' test
 ```
 
-当前 **210 个测试**（207 XCTest + 3 Swift Testing），覆盖服务层聚合逻辑、识别流程状态机、业务日换算、导出导入去重等。测试统计注意：XCTest 输出 `Test Case ... passed`，Swift Testing 输出 `✔`，两者都要计入。
+当前 **408 个单元测试（1 个跳过）+ 1 个 UI 测试**，覆盖服务层聚合逻辑、识别流程状态机、业务日换算、导出导入去重等；`server/` 另有 **175** 个测试。测试统计注意：XCTest 输出 `Test Case ... passed`，Swift Testing 输出 `✔`，两者都要计入。
 
 ---
 
