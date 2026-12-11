@@ -30,6 +30,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.somethingwierd.FoodJournal
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     entitlements:
       path: FoodJournal/FoodJournal.entitlements
       properties:
@@ -40,7 +41,10 @@ targets:
         CFBundleDisplayName: 今天吃什么
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+          UIImageName: LaunchCover
+          UIImageRespectsSafeAreaInsets: false
         NSCameraUsageDescription: "拍照用于识别饮食内容并记录营养信息"
         NSHealthShareUsageDescription: "读取你的运动消耗、睡眠与心率数据，用于今日健康概览、统计与健康建议。"
         BGTaskSchedulerPermittedIdentifiers:
